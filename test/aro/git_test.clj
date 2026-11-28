@@ -803,8 +803,10 @@
 
 (deftest a-mirror-git-would-read-as-an-option-is-never-used
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
-        r (assoc (repository upstream :plain) :mirrors ["--upload-pack=touch pwned"])]
+        mirror (str "--upload-pack=touch " (path "pwned"))
+        r (assoc (repository upstream :plain) :mirrors [mirror])]
     (git/clone! (s/io) r)
-    (is (= [{:status :warned :mirror "--upload-pack=touch pwned"
-             :message "--upload-pack=touch pwned cannot be reached: it starts with -, which git reads as an option"}]
-           (:mirrors (git/sync-mirrors! (s/io) r))))))
+    (is (= [{:status :warned :mirror mirror
+             :message (str mirror " cannot be reached: it starts with -, which git reads as an option")}]
+           (:mirrors (git/sync-mirrors! (s/io) r))))
+    (is (not (fs/exists? (path "pwned"))) "git ls-remote would run the --upload-pack command")))
