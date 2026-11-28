@@ -9,7 +9,8 @@
     - :runner, the briko.process runner of git, ssh and the hooks.
     - :env, :extra-env and :processes, as aro.git describes.
     - :transport and :clock, the briko.http transport of forge requests
-      and the briko.http.json clock their retries wait on."
+      and the briko.http.json clock their retries wait on.
+    - :terminal, the briko.terminal Terminal that sizes the help."
   (:require [aro.compare :as compare]
             [aro.config :as config]
             [aro.forge :as forge]
@@ -18,62 +19,96 @@
             [aro.model :as model]
             [aro.orphans :as orphans]
             [aro.sessions :as sessions]
-            [babashka.cli :as cli]
             [babashka.fs :as fs]
+            [briko.cli :as cli]
+            [briko.concurrent :as concurrent]
             [briko.inventory :as inventory]
             [briko.process :as process]
             [briko.ssh-tunnel :as ssh-tunnel]
+            [briko.terminal :as terminal]
+            [briko.text :as text]
             [clojure.pprint :as pprint]
-            [clojure.string :as str])
-  (:import (java.util.concurrent Semaphore)))
+            [clojure.string :as str]))
 
-(def usage
-  "Usage: aro [--config FILE] COMMAND [ARGS]
+(defn- positive
+  "The count of at least 1 that `text`, a command line value of at most
+  six digits, names, or nil, which briko.cli refuses as an invalid value."
+  [text]
+  (when (re-matches #"[1-9][0-9]{0,5}" text) (parse-long text)))
 
-Commands:
-  fetch [SOURCE...]        List the repositories of the sources from their forges into the inventory
-  list [REPO...] [--dirs]  Print every repository with its layout and directory, and with --dirs
-                           the canonical directory of every checkout of the cloned ones, one per line
-  generate [--out DIR]     Write the sessions of :session-managers and the ttt workspaces
-  compare [--toml FILE]... Compare the generated files with those on disk and print suggested overrides
-  clone [REPO...] [--max N] [--delay SECONDS]
-                           Clone the repositories that are missing, one at a time, at most N of them
-  update [REPO...] [--jobs N]
-                           Fetch every clone and bring its branches up to date, keeping local changes,
-                           and with :push-mirrors sync the mirrors
-  mirror [REPO...] [--jobs N]
-                           Fetch every clone with :mirrors and push origin's default branch and tags to them
-  maintain --schedule hourly|daily|weekly [REPO...] [--jobs N]
-                           Run git's maintenance tasks for the schedule in every clone
-  prune [REPO...] [--dry-run] [--switch-merged] [--jobs N]
-                           Delete local branches whose commits the default branch of origin holds,
-                           and with --switch-merged first return checkouts on merged branches to their home branch
-  orphans [--delete]       List the clones below the git root that no repository names, and with --delete
-                           remove those without local work
-  layout REPO worktrees|plain [--keep BRANCH]
-                           Switch a clone between the worktrees and the plain layout
+(def spec
+  "The command line of aro, read by briko.cli and rendered as its help."
+  {:usage "aro [--config FILE] COMMAND [ARGS]"
+   :commands [{:name "fetch" :usage "fetch [SOURCE...]"
+               :desc "List the repositories of the sources from their forges into the inventory"}
+              {:name "list" :usage "list [REPO...] [--dirs]"
+               :desc "Print every repository with its layout and directory, and with --dirs the canonical directory of every checkout of the cloned ones, one per line"}
+              {:name "generate" :usage "generate [--out DIR]"
+               :desc "Write the sessions of :session-managers and the ttt workspaces"}
+              {:name "compare" :usage "compare [--toml FILE]..."
+               :desc "Compare the generated files with those on disk and print suggested overrides"}
+              {:name "clone" :usage "clone [REPO...] [--max N] [--delay SECONDS]"
+               :desc "Clone the repositories that are missing, one at a time, at most N of them"}
+              {:name "update" :usage "update [REPO...] [--jobs N]"
+               :desc "Fetch every clone and bring its branches up to date, keeping local changes, and with :push-mirrors sync the mirrors"}
+              {:name "mirror" :usage "mirror [REPO...] [--jobs N]"
+               :desc "Fetch every clone with :mirrors and push origin's default branch and tags to them"}
+              {:name "maintain" :usage "maintain --schedule hourly|daily|weekly [REPO...] [--jobs N]"
+               :desc "Run git's maintenance tasks for the schedule in every clone"}
+              {:name "prune" :usage "prune [REPO...] [--dry-run] [--switch-merged] [--jobs N]"
+               :desc "Delete local branches whose commits the default branch of origin holds, and with --switch-merged first return checkouts on merged branches to their home branch"}
+              {:name "orphans" :usage "orphans [--delete]"
+               :desc "List the clones below the git root that no repository names, and with --delete remove those without local work"}
+              {:name "layout" :usage "layout REPO worktrees|plain [--keep BRANCH]"
+               :desc "Switch a clone between the worktrees and the plain layout"}]
+   :options [{:name :config :ref "FILE" :desc "The config file"}
+             {:name :out :ref "DIR" :desc "Write generated files below this directory"}
+             {:name :toml :ref "FILE" :repeat? true :desc "chezmoi data files listing repositories"}
+             {:name :jobs :ref "N" :coerce positive :default 4 :desc "Work on at most N repositories at a time"}
+             {:name :max :ref "N" :coerce positive :desc "Clone at most N repositories"}
+             {:name :delay :ref "SECONDS" :coerce :long :desc "Seconds between two clones"}
+             {:name :keep :ref "BRANCH" :desc "The branch whose worktree becomes the plain clone"}
+             {:name :schedule :desc "hourly, daily or weekly"}
+             {:name :dry-run :coerce :boolean :desc "Report what would be deleted"}
+             {:name :switch-merged :coerce :boolean :desc "Return checkouts on merged branches to their home branch before pruning"}
+             {:name :delete :coerce :boolean :desc "Remove the orphans that hold no local work"}
+             {:name :dirs :coerce :boolean :desc "Print the directory of every checkout, one per line"}
+             {:name :help :aliases [:h] :coerce :boolean :desc "Print this help"}]
+   :notes "REPO is an id like github.com:metio/aro or a directory inside a clone."})
 
-REPO is an id like github.com:metio/aro or a directory inside a clone.")
+(defn usage
+  "The help of aro, wrapped to the width of the terminal stdout is, else
+  to 80 columns, both decided through the :terminal of `io`."
+  [io]
+  (let [opts (select-keys io [:terminal])]
+    (cli/help spec {:width (if (terminal/terminal? :stdout opts) (terminal/width opts) 80)})))
+
+(defn- printable
+  "`parts` joined, every line made printable by briko.text: escape
+  sequences removed and hidden code points shown, so a message carrying
+  git's or a forge's text cannot steer the terminal."
+  [parts]
+  (str/join "\n" (map text/printable (str/split-lines (str/join parts)))))
 
 (defn- ok
   "Prints `parts` as one [OK] line on stdout."
   [& parts]
-  (println (str "[OK] " (str/join parts))))
+  (println (str "[OK] " (printable parts))))
 
 (defn- skipped
   "Prints `parts` as one [SKIP] line on stdout."
   [& parts]
-  (println (str "[SKIP] " (str/join parts))))
+  (println (str "[SKIP] " (printable parts))))
 
 (defn- warn
   "Prints `parts` as one [WARN] line on stdout."
   [& parts]
-  (println (str "[WARN] " (str/join parts))))
+  (println (str "[WARN] " (printable parts))))
 
 (defn- error
   "Prints `parts` as one [ERROR] line on stderr."
   [& parts]
-  (binding [*out* *err*] (println (str "[ERROR] " (str/join parts)))))
+  (binding [*out* *err*] (println (str "[ERROR] " (printable parts)))))
 
 (defn- run-hook!
   "Runs the hook of `event`, if any, through briko.process with the :runner
@@ -277,23 +312,21 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
   (or (= :failed status) (some #(= :failed (:status %)) checkouts)))
 
 (defn run-all!
-  "Runs `work` on each of `repositories` with at most `jobs` at a time and
-  passes each repository and its result to `report` once it is done.
-  Returns whether none failed."
+  "Runs `work` on each of `repositories` with briko.concurrent, at most
+  `jobs` at a time, and passes each repository and its result to `report`
+  once it is done, one report at a time. A `work` that throws yields
+  {:status :failed :message}, so every repository runs. Returns whether
+  none failed."
   [repositories jobs work report]
-  (let [permits (Semaphore. (max 1 jobs))
-        lock (Object.)
-        tasks (mapv (fn [r]
-                      (future
-                        (.acquire permits)
-                        (try
-                          (let [result (try (work r)
-                                            (catch Exception e {:status :failed :message (ex-message e)}))]
-                            (locking lock (report r result))
-                            result)
-                          (finally (.release permits)))))
-                    repositories)]
-    (not-any? failed? (mapv deref tasks))))
+  (let [lock (Object.)]
+    (not-any? failed?
+              (concurrent/map-all (fn [r]
+                                    (let [result (try (work r)
+                                                      (catch Exception e {:status :failed :message (ex-message e)}))]
+                                      (locking lock (report r result))
+                                      result))
+                                  repositories
+                                  {:parallelism jobs}))))
 
 (defn- with-mirrors
   "`update` followed, once it is done, by the sync of the mirrors, whose
@@ -376,40 +409,12 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
       (println (str "Set {:repositories {" (pr-str (:id r)) " {:layout " (keyword target) "}}} in the config so sessions and clones follow.")))
     true))
 
-(def ^:private spec
-  {:config {:desc "The config file"}
-   :out {:desc "Write generated files below this directory"}
-   :toml {:coerce [] :desc "chezmoi data files listing repositories"}
-   :jobs {:coerce :long :default 4}
-   :max {:coerce :long :desc "Clone at most N repositories"}
-   :delay {:coerce :long :desc "Seconds between two clones"}
-   :keep {:desc "The branch whose worktree becomes the plain clone"}
-   :schedule {:desc "hourly, daily or weekly"}
-   :dry-run {:coerce :boolean :desc "Report what would be deleted"}
-   :switch-merged {:coerce :boolean :desc "Return checkouts on merged branches to their home branch before pruning"}
-   :delete {:coerce :boolean :desc "Remove the orphans that hold no local work"}
-   :dirs {:coerce :boolean :desc "Print the directory of every checkout, one per line"}
-   :help {:coerce :boolean :alias :h}})
-
 (defn parse
-  "{:args :opts} of `argv`, options taken from anywhere around the command
-  and its arguments, everything after -- an argument."
+  "{:command :args :opts} of `argv`, read by briko.cli with `spec`: options
+  anywhere around the command and its arguments, everything after -- an
+  argument."
   [argv]
-  (loop [[a & more] argv options [] args []]
-    (cond
-      (nil? a) {:args args :opts (cli/parse-opts options {:spec spec})}
-      (= "--" a) (recur nil options (into args more))
-      (and (str/starts-with? a "-") (not= "-" a))
-      (let [k (keyword (str/replace a #"^--?|=.*$" ""))
-            _ (when-not (or (contains? spec k) (= :h k))
-                (throw (ex-info (str "unknown option " a) {:aro/problem :usage})))
-            flag? (or (str/includes? a "=") (= :boolean (get-in spec [k :coerce])) (= :h k))
-            _ (when (and (not flag?) (empty? more))
-                (throw (ex-info (str "option " a " needs a value") {:aro/problem :usage})))]
-        (if flag?
-          (recur more (conj options a) args)
-          (recur (rest more) (conj options a (first more)) args)))
-      :else (recur more options (conj args a)))))
+  (cli/parse argv spec))
 
 (defn- load-config
   "The config at the --config path, which must exist, or at the default path,
@@ -429,12 +434,10 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
   ([argv] (run argv {}))
   ([argv io]
     (try
-      (let [{:keys [args opts]} (parse argv)
-            [command & args] args]
+      (let [{:keys [command args opts]} (parse argv)]
         (cond
-          (:help opts) (do (println usage) 0)
-          ;; an option that swallowed the command leaves none, and nothing ran
-          (nil? command) (do (error "no command given") (println usage) 1)
+          (:help opts) (do (println (usage io)) 0)
+          (nil? command) (do (error "no command given") (println (usage io)) 1)
           :else
           (let [config (load-config opts)
                 success (case command
@@ -449,13 +452,13 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
                           "maintain" (maintain-all! io (model/find-repositories (repositories config) args) opts)
                           "prune" (prune-all! io config (model/find-repositories (repositories config) args) opts)
                           "orphans" (orphans! io config (repositories config) (:delete opts))
-                          "layout" (layout! io config args opts)
-                          (do (error "unknown command " command) (println usage) false))]
+                          "layout" (layout! io config args opts))]
             (if success 0 1))))
       (catch clojure.lang.ExceptionInfo e
         (error (ex-message e))
-        (when (= :usage (:aro/problem (ex-data e)))
-          (println usage))
+        (when (or (= :usage (:aro/problem (ex-data e)))
+                  (contains? cli/refusal-types (:type (ex-data e))))
+          (println (usage io)))
         1))))
 
 (defn -main
