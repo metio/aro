@@ -423,9 +423,9 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
 
 (defn run
   "Runs the command `argv` names and returns the process exit code. `io`
-  holds the implementations aro reaches the system through, as aro.git
-  describes; :runner also starts the hooks. Without `io`, or with an empty
-  map, aro runs the real programs."
+  holds the implementations aro reaches the system through, as the
+  namespace docstring lists them. Without `io`, or with an empty map, aro
+  runs the real programs and talks to the real forges."
   ([argv] (run argv {}))
   ([argv io]
     (try
