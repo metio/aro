@@ -2,15 +2,27 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns aro.support
-  (:require [aro.git :as git]
-            [babashka.fs :as fs]
-            [babashka.process :as process]
+  (:require [babashka.fs :as fs]
+            [briko.git :as bgit]
             [clojure.string :as str]))
 
 (def ^:dynamic *root* nil)
 
-(defn path [& parts]
+(defn path
+  "The path of `parts` below this test's directory."
+  [& parts]
   (str (apply fs/path *root* parts)))
+
+(defn git-env
+  "The variables that make git read only this test's own config."
+  []
+  {"GIT_CONFIG_GLOBAL" (path "gitconfig") "GIT_CONFIG_NOSYSTEM" "1"})
+
+(defn io
+  "The `io` of aro.git for this test: the real git, reading only this
+  test's own config, and `more` merged over it."
+  ([] (io {}))
+  ([more] (merge {:extra-env (git-env)} more)))
 
 (defn with-root
   "Runs `f` in a fresh directory, with git reading only a config of this
@@ -20,20 +32,14 @@
         gitconfig (str (fs/path root "gitconfig"))]
     (spit gitconfig "[user]\n\tname = aro\n\temail = aro@example.org\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n[advice]\n\tdetachedHead = false\n")
     (try
-      (binding [*root* root
-                git/*environment* {"GIT_CONFIG_GLOBAL" gitconfig "GIT_CONFIG_NOSYSTEM" "1"}]
+      (binding [*root* root]
         (f))
       (finally (fs/delete-tree root)))))
 
 (defn git
   "Runs git in `dir` and returns its trimmed output, throwing on failure."
   [dir & args]
-  (let [{:keys [exit out err]} (apply process/shell {:out :string :err :string :continue true :dir dir
-                                                     :extra-env git/*environment*}
-                                      "git" args)]
-    (when-not (zero? exit)
-      (throw (ex-info (str "git " (str/join " " args) ": " err) {})))
-    (str/trimr out)))
+  (str/trimr (bgit/git! (mapv str args) {:dir (str dir) :extra-env (git-env)})))
 
 (defn commit!
   "Writes `files`, {relative-path content}, in `dir` and commits them."
@@ -56,6 +62,9 @@
     (git work "push" "--quiet" "origin" "main")
     {:url bare :work work}))
 
-(defn push! [{:keys [work]} message files]
+(defn push!
+  "Commits `files` with `message` in the :work clone of an upstream and pushes
+  them to its main."
+  [{:keys [work]} message files]
   (commit! work message files)
   (git work "push" "--quiet" "origin" "main"))

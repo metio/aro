@@ -2,6 +2,9 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns aro.main
+  "aro's command line. Every function that reaches git, a hook or the
+  process list takes `io` first, the map of implementations aro.git
+  describes; `run` defaults it to the real ones."
   (:require [aro.compare :as compare]
             [aro.config :as config]
             [aro.forge :as forge]
@@ -13,7 +16,7 @@
             [aro.tunnel :as tunnel]
             [babashka.cli :as cli]
             [babashka.fs :as fs]
-            [babashka.process :as process]
+            [briko.process :as process]
             [briko.inventory :as inventory]
             [clojure.pprint :as pprint]
             [clojure.string :as str])
@@ -47,23 +50,40 @@ Commands:
 
 REPO is an id like github.com:metio/aro or a directory inside a clone.")
 
-(defn- ok [& parts] (println (str "[OK] " (str/join parts))))
-(defn- skipped [& parts] (println (str "[SKIP] " (str/join parts))))
-(defn- warn [& parts] (println (str "[WARN] " (str/join parts))))
-(defn- error [& parts] (binding [*out* *err*] (println (str "[ERROR] " (str/join parts)))))
+(defn- ok
+  "Prints `parts` as one [OK] line on stdout."
+  [& parts]
+  (println (str "[OK] " (str/join parts))))
+
+(defn- skipped
+  "Prints `parts` as one [SKIP] line on stdout."
+  [& parts]
+  (println (str "[SKIP] " (str/join parts))))
+
+(defn- warn
+  "Prints `parts` as one [WARN] line on stdout."
+  [& parts]
+  (println (str "[WARN] " (str/join parts))))
+
+(defn- error
+  "Prints `parts` as one [ERROR] line on stderr."
+  [& parts]
+  (binding [*out* *err*] (println (str "[ERROR] " (str/join parts)))))
 
 (defn- run-hook!
-  "Runs the hook of `event`, if any, and returns whether it succeeded; a
-  program that cannot be started fails like one that exits non-zero."
-  [config event replacements]
+  "Runs the hook of `event`, if any, through briko.process with the :runner
+  of `io`, and returns whether it succeeded. The hook is an argv whose
+  `{key}` placeholders take the values of `replacements`; it runs without a
+  deadline and with stdin closed, its stderr goes to aro's stderr and its
+  stdout is printed once it ends. A program that cannot be started fails
+  like one that exits non-zero."
+  [io config event replacements]
   (if-let [command (get-in config [:hooks event])]
-    (let [command (map #(reduce-kv (fn [s k v] (str/replace s (str "{" (name k) "}") (str v))) % replacements) command)
-          exit (try (:exit (apply process/shell {:continue true} command))
-                    (catch java.io.IOException e
-                      (error "the " (name event) " hook cannot run: " (ex-message e))
-                      nil))]
+    (let [argv (mapv #(reduce-kv (fn [s k v] (str/replace s (str "{" (name k) "}") (str v))) % replacements) command)
+          {:keys [exit out launched?]} (process/run argv {:runner (:runner io) :timeout-ms :none :inherit-err? true})]
+      (when (seq out) (print out) (flush))
       (cond
-        (nil? exit) false
+        (not launched?) (do (error "the " (name event) " hook cannot run: " (first argv) " cannot be started") false)
         (zero? exit) true
         :else (do (error "the " (name event) " hook exited with " exit) false)))
     true))
@@ -78,7 +98,7 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
   "Fetches the sources named in `ids`, every source without, and writes the
   inventory. A source that fails keeps its previous records. Returns whether
   every source and the :fetched hook succeeded."
-  [config ids & {:keys [get-json] :or {get-json forge/json-getter}}]
+  [io config ids & {:keys [get-json] :or {get-json forge/json-getter}}]
   (let [known (set (map :id (:sources config)))
         unknown (remove known ids)]
     (when (seq unknown)
@@ -101,14 +121,19 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
                         before results)]
       (let [hook-ok (if (inventory/write! path after)
                       (do (ok "wrote " path)
-                          (run-hook! config :fetched {:inventory path}))
+                          (run-hook! io config :fetched {:inventory path}))
                       true)]
         (and (every? second results) hook-ok)))))
 
-(defn- repositories [config]
+(defn- repositories
+  "The repositories of `config` and the inventory it names."
+  [config]
   (model/repositories config (:sources (read-inventory (:inventory config)))))
 
-(defn- list! [repositories]
+(defn- list!
+  "Prints the id, layout, branch and directory of each of `repositories`,
+  one per line, and returns true."
+  [repositories]
   (doseq [r repositories]
     (println (str (:id r) "\t" (name (:layout r)) "\t" (:branch r) "\t" (:dir r))))
   true)
@@ -117,16 +142,20 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
   "Prints the directory of every checkout of `repositories` once, with every
   symlink resolved, one per line, for tools that read the checkouts aro
   manages."
-  [repositories]
+  [io repositories]
   (doseq [dir (->> repositories
-                   (mapcat (comp git/checkouts :dir))
+                   (mapcat (comp (partial git/checkouts io) :dir))
                    (map #(str (fs/canonicalize %)))
                    distinct
                    sort)]
     (println dir))
   true)
 
-(defn- generate! [config {:keys [out]}]
+(defn- generate!
+  "Writes the sessions of :session-managers and the ttt workspaces, below
+  `out` when given, and deletes those the manifest lists that are no longer
+  generated. Returns true."
+  [config {:keys [out]}]
   (let [config (cond-> config
                  out (assoc :airmux-dir (str (fs/path out "airmux")) :ttt-dir (str (fs/path out "ttt"))
                             :sesh-file (str (fs/path out "sesh" "aro.toml")) :manifest (str (fs/path out "generated"))))
@@ -139,14 +168,20 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
     (doseq [path deleted] (ok "deleted " path))
     true))
 
-(defn- print-edn [label value]
+(defn- print-edn
+  "Prints `value` as EDN under the comment `label`, unless it is empty."
+  [label value]
   (when (seq value)
     (println)
     (println (str ";; " label))
     (pprint/pprint value)))
 
-(defn- compare! [config {:keys [toml]}]
-  (let [result (compare/compare-all config
+(defn- compare!
+  "Prints how the generated files differ from those on disk and the
+  overrides that would close the gap, reading the chezmoi data files
+  `toml`. Returns true."
+  [io config {:keys [toml]}]
+  (let [result (compare/compare-all io config
                                     (:sources (read-inventory (:inventory config)))
                                     (compare/read-toml-repositories toml))]
     (doseq [[status text] (sort-by first (:report result))]
@@ -162,14 +197,14 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
   and at most `max` of them, so that a run with many missing ones leaves the
   rest to later runs. `delay` seconds pass between two clones. Returns
   whether none failed."
-  [repositories max delay & {:keys [sleep!] :or {sleep! #(Thread/sleep (long (* 1000 %)))}}]
-  (let [missing (remove (comp git/layout-on-disk :dir) repositories)
+  [io repositories max delay & {:keys [sleep!] :or {sleep! #(Thread/sleep (long (* 1000 %)))}}]
+  (let [missing (remove (comp (partial git/layout-on-disk io) :dir) repositories)
         [now later] (if max (split-at max missing) [missing []])
         success (reduce (fn [success [i r]]
                           (when (and (pos? i) delay (pos? delay))
                             (sleep! delay))
                           (try
-                            (git/clone! r)
+                            (git/clone! io r)
                             (ok "cloned " (:id r) " into " (:dir r))
                             success
                             (catch Exception e
@@ -181,7 +216,10 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
       (ok (count later) " more missing, left for the next run"))
     success))
 
-(defn- report-update [{:keys [id]} {:keys [status message checkouts]}]
+(defn- report-update
+  "Prints the result of updating the repository `id`, nothing for a
+  checkout that was already current."
+  [{:keys [id]} {:keys [status message checkouts]}]
   (case status
     :missing (skipped id ": " message)
     :failed (error id ": " message)
@@ -192,20 +230,28 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
               :skipped (skipped id " (" checkout "): " message)
               :failed (error id " (" checkout "): " message)))))
 
-(defn- report-mirrors [{:keys [id] :as repository} {:keys [mirrors] :as result}]
+(defn- report-mirrors
+  "Prints the update result of `repository`, then the result of each of
+  its mirrors."
+  [{:keys [id] :as repository} {:keys [mirrors] :as result}]
   (report-update repository result)
   (doseq [{:keys [status message]} mirrors]
     (case status
       :updated (ok id ": " message)
       :warned (warn id ": " message))))
 
-(defn- report-maintain [{:keys [id]} {:keys [status message]}]
+(defn- report-maintain
+  "Prints a failed maintenance run of the repository `id`, nothing else."
+  [{:keys [id]} {:keys [status message]}]
   (case status
     :missing nil
     :failed (error id ": " message)
     :done nil))
 
-(defn- report-prune [{:keys [id]} {:keys [status message switches deleted tips kept]} dry-run]
+(defn- report-prune
+  "Prints the switches, deleted and kept branches of pruning the repository
+  `id`, as would-be deletions with `dry-run`."
+  [{:keys [id]} {:keys [status message switches deleted tips kept]} dry-run]
   (case status
     :missing nil
     :failed (error id ": " message)
@@ -216,7 +262,9 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
               (doseq [{:keys [branch message]} kept]
                 (skipped id ": kept " branch ": " message)))))
 
-(defn- failed? [{:keys [status checkouts]}]
+(defn- failed?
+  "Whether a result, or one of its checkouts, failed."
+  [{:keys [status checkouts]}]
   (or (= :failed status) (some #(= :failed (:status %)) checkouts)))
 
 (defn run-all!
@@ -241,45 +289,49 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
 (defn- with-mirrors
   "`update` followed, once it is done, by the sync of the mirrors, whose
   results go under :mirrors."
-  [update]
+  [io update]
   (fn [repository]
     (let [result (update repository)]
       (if (= :done (:status result))
-        (assoc result :mirrors (:mirrors (git/sync-mirrors! repository)))
+        (assoc result :mirrors (:mirrors (git/sync-mirrors! io repository)))
         result))))
 
 (defn update-all!
   "Updates each of `repositories`, at most `jobs` at a time, and syncs their
   mirrors when the config sets :push-mirrors. Returns whether none failed."
-  [config repositories jobs]
-  (run-all! repositories jobs (cond-> git/update! (:push-mirrors config) with-mirrors) report-mirrors))
+  [io config repositories jobs]
+  (run-all! repositories jobs (cond->> (partial git/update! io) (:push-mirrors config) (with-mirrors io)) report-mirrors))
 
 (defn mirror-all!
   "Fetches each of `repositories` that has :mirrors and pushes origin's
   default branch and tags to them, at most `jobs` at a time. A mirror that
   cannot be synced is a warning; only a failed fetch fails. Returns whether
   none failed."
-  [repositories jobs]
+  [io repositories jobs]
   (run-all! (filter (comp seq :mirrors) repositories) jobs
-            (with-mirrors (fn [{:keys [dir]}]
-                            (if (git/layout-on-disk dir)
-                              (or (git/fetch! dir) {:status :done})
+            (with-mirrors io (fn [{:keys [dir]}]
+                            (if (git/layout-on-disk io dir)
+                              (or (git/fetch! io dir) {:status :done})
                               {:status :missing :message "not cloned"})))
             report-mirrors))
 
-(defn- maintain-all! [repositories {:keys [schedule jobs]}]
+(defn- maintain-all!
+  "Runs git maintenance for `schedule` in each of `repositories`, at most
+  `jobs` at a time. Refuses a schedule outside aro.git/schedules. Returns
+  whether none failed."
+  [io repositories {:keys [schedule jobs]}]
   (when-not (git/schedules schedule)
     (throw (ex-info (str "--schedule is one of " (str/join ", " (sort git/schedules)))
                     {:aro/problem :usage})))
-  (run-all! repositories jobs #(git/maintain! % schedule) report-maintain))
+  (run-all! repositories jobs #(git/maintain! io % schedule) report-maintain))
 
 (defn- prune-all!
   "Prunes each of `repositories`. --switch-merged returns checkouts on merged
   branches to their home branches right away; :switch-merged in the config
   does so once their HEAD has rested for :quiet-hours, which suits a timer."
-  [config repositories {:keys [dry-run switch-merged jobs]}]
+  [io config repositories {:keys [dry-run switch-merged jobs]}]
   (run-all! repositories jobs
-            #(git/prune-branches! % dry-run
+            #(git/prune-branches! io % dry-run
                                   :switch-merged (or switch-merged (:switch-merged %))
                                   :quiet-seconds (if switch-merged 0 (* 3600 (:quiet-hours config))))
             #(report-prune %1 %2 dry-run)))
@@ -288,24 +340,28 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
   "Prints the clones below the git root that no repository names, with what
   each holds only locally, and with `delete` removes those holding nothing.
   Returns whether every orphan is gone or was only listed."
-  [config repositories delete]
+  [io config repositories delete]
   (reduce (fn [success dir]
             (if delete
-              (let [{:keys [status reasons]} (orphans/remove! dir (:git-root config))]
+              (let [{:keys [status reasons]} (orphans/remove! io dir (:git-root config))]
                 (if (= :removed status)
                   (do (ok "removed " dir) success)
                   (do (skipped dir " kept: " (str/join "; " reasons)) false)))
-              (let [reasons (git/local-work dir)]
+              (let [reasons (git/local-work io dir)]
                 (println (str dir (when (seq reasons) (str "  (" (str/join "; " reasons) ")"))))
                 success)))
           true
-          (orphans/orphans config repositories)))
+          (orphans/orphans io config repositories)))
 
-(defn- layout! [config [repo target] {:keys [keep]}]
+(defn- layout!
+  "Switches the clone of `repo` to the `target` layout, worktrees or plain,
+  keeping the worktree of `keep` for plain, and says how to record the new
+  layout in the config. Returns true."
+  [io config [repo target] {:keys [keep]}]
   (let [[r] (model/find-repositories (repositories config) [repo])]
     (case target
-      "worktrees" (ok "moved the checkout into " (git/to-worktrees! (:dir r) (:branch r)))
-      "plain" (ok (git/to-plain! (:dir r) (or keep (:branch r))) " is a plain clone of " (or keep (:branch r)))
+      "worktrees" (ok "moved the checkout into " (git/to-worktrees! io (:dir r) (:branch r)))
+      "plain" (ok (git/to-plain! io (:dir r) (or keep (:branch r))) " is a plain clone of " (or keep (:branch r)))
       (throw (ex-info (str "the layout is worktrees or plain, not " target) {:aro/problem :usage})))
     (when (not= (keyword target) (:layout r))
       (println (str "Set {:repositories {" (pr-str (:id r)) " {:layout " (keyword target) "}}} in the config so sessions and clones follow.")))
@@ -357,39 +413,45 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
     (config/load-config (config/default-path))))
 
 (defn run
-  "Runs the command `argv` names and returns the process exit code."
-  [argv]
-  (try
-    (let [{:keys [args opts]} (parse argv)
-          [command & args] args]
-      (cond
-        (:help opts) (do (println usage) 0)
-        ;; an option that swallowed the command leaves none, and nothing ran
-        (nil? command) (do (error "no command given") (println usage) 1)
-        :else
-        (let [config (load-config opts)
-              success (case command
-                        "fetch" (fetch! config args)
-                        "list" (let [found (model/find-repositories (repositories config) args)]
-                                 (if (:dirs opts) (list-dirs! found) (list! found)))
-                        "generate" (generate! config opts)
-                        "compare" (compare! config opts)
-                        "clone" (clone-all! (model/find-repositories (repositories config) args) (:max opts) (or (:delay opts) (:delay config)))
-                        "update" (update-all! config (model/find-repositories (repositories config) args) (:jobs opts))
-                        "mirror" (mirror-all! (model/find-repositories (repositories config) args) (:jobs opts))
-                        "maintain" (maintain-all! (model/find-repositories (repositories config) args) opts)
-                        "prune" (prune-all! config (model/find-repositories (repositories config) args) opts)
-                        "orphans" (orphans! config (repositories config) (:delete opts))
-                        "layout" (layout! config args opts)
-                        (do (error "unknown command " command) (println usage) false))]
-          (if success 0 1))))
-    (catch clojure.lang.ExceptionInfo e
-      (error (ex-message e))
-      (when (= :usage (:aro/problem (ex-data e)))
-        (println usage))
-      1)))
+  "Runs the command `argv` names and returns the process exit code. `io`
+  holds the implementations aro reaches the system through, as aro.git
+  describes; :runner also starts the hooks. Without `io`, or with an empty
+  map, aro runs the real programs."
+  ([argv] (run argv {}))
+  ([argv io]
+    (try
+      (let [{:keys [args opts]} (parse argv)
+            [command & args] args]
+        (cond
+          (:help opts) (do (println usage) 0)
+          ;; an option that swallowed the command leaves none, and nothing ran
+          (nil? command) (do (error "no command given") (println usage) 1)
+          :else
+          (let [config (load-config opts)
+                success (case command
+                          "fetch" (fetch! io config args)
+                          "list" (let [found (model/find-repositories (repositories config) args)]
+                                   (if (:dirs opts) (list-dirs! io found) (list! found)))
+                          "generate" (generate! config opts)
+                          "compare" (compare! io config opts)
+                          "clone" (clone-all! io (model/find-repositories (repositories config) args) (:max opts) (or (:delay opts) (:delay config)))
+                          "update" (update-all! io config (model/find-repositories (repositories config) args) (:jobs opts))
+                          "mirror" (mirror-all! io (model/find-repositories (repositories config) args) (:jobs opts))
+                          "maintain" (maintain-all! io (model/find-repositories (repositories config) args) opts)
+                          "prune" (prune-all! io config (model/find-repositories (repositories config) args) opts)
+                          "orphans" (orphans! io config (repositories config) (:delete opts))
+                          "layout" (layout! io config args opts)
+                          (do (error "unknown command " command) (println usage) false))]
+            (if success 0 1))))
+      (catch clojure.lang.ExceptionInfo e
+        (error (ex-message e))
+        (when (= :usage (:aro/problem (ex-data e)))
+          (println usage))
+        1))))
 
-(defn -main [& argv]
+(defn -main
+  "Runs aro with the command line `argv` and exits with its code."
+  [& argv]
   (let [code (run argv)]
     (shutdown-agents)
     (System/exit code)))

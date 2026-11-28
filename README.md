@@ -38,6 +38,8 @@ aro layout REPO worktrees|plain [--keep B]  # switch a clone between the layouts
  :hooks {:fetched ["/home/me/.local/bin/git-commit-and-push-file" "{inventory}" "chore: update the aro inventory"]}}
 ```
 
+A hook is a program and its arguments, run as they are without a shell, so `["sh" "-c" "…"]` is the way to use shell syntax. `{inventory}` is replaced by the inventory's path. The hook runs without a deadline and with its standard input closed, its error output goes to aro's, and aro prints its output once it ends. A hook that cannot be started or that fails makes `aro fetch` fail.
+
 Comment lines at the top of the inventory, such as a license header, survive a rewrite. The format comes from [briko](https://github.com/metio/briko)'s `briko.inventory`, which [krei](https://github.com/metio/krei) reads as well. A rewrite goes to a temporary file `.inventory.edn.briko-<32 hex digits>.tmp` beside the inventory. That file reaches the disk before it replaces the inventory in one rename, and it gets the mode the umask allows. Reading is strict. The command fails, naming the file, on an inventory larger than 8 mebibytes or holding a tagged literal. It fails the same way on a record missing a key or holding a value of the wrong type, and on a source listing one repository twice. `aro fetch` refuses to write records the inventory could not read back. A missing inventory reads as one without repositories.
 
 ## Sources
@@ -122,7 +124,7 @@ The plain layout is an ordinary clone. The worktrees layout is a bare repository
 
 With `:push-mirrors true` in the config, `aro update` also syncs the mirrors of each repository after fetching it, as `aro mirror` does.
 
-Skipped branches print `[SKIP]` with the reason. A failed fetch prints `[ERROR]` and makes the command exit non-zero, which suits a systemd timer with `OnFailure=`. Git runs with `GIT_TERMINAL_PROMPT=0` and, unless `GIT_SSH_COMMAND`, `GIT_SSH` or a `core.sshCommand` for the checkout is set, `ssh -o BatchMode=yes`, so a run without a terminal fails instead of waiting for input. A configured ssh command is used as it is, so add `-o BatchMode=yes` to it for unattended runs.
+Skipped branches print `[SKIP]` with the reason. A failed fetch prints `[ERROR]` and makes the command exit non-zero, which suits a systemd timer with `OnFailure=`. Git runs with its standard input closed and never asks for input: terminal prompts, askpass programs, Git Credential Manager dialogs, editors, and pagers are switched off, and git's messages are in English (`LC_ALL=C`). Credential helpers from your git config still answer. Unless `GIT_SSH_COMMAND`, `GIT_SSH` or a `core.sshCommand` for the checkout is set, ssh runs as `ssh -o BatchMode=yes`, so a run without a terminal fails instead of waiting for input. A configured ssh command is used as it is, so add `-o BatchMode=yes` to it for unattended runs. A mirror that starts with `-` is never passed to git, which would read it as an option, and is reported as a warning.
 
 ## Mirror sync
 

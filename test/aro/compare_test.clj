@@ -19,7 +19,7 @@
    :repositories {} :groups [{:id "all" :match [{:namespace "metio"}]}] :sessions {}})
 
 (defn- run [config toml]
-  (compare/compare-all config {"metio" [(record "metio/ilo") (record "metio/aro") (record "metio/new")
+  (compare/compare-all (s/io) config {"metio" [(record "metio/ilo") (record "metio/aro") (record "metio/new")
                                         (assoc (record "metio/old") :archived true)]}
                        toml))
 
@@ -50,7 +50,7 @@
 (deftest sessions-naming-missing-directories-keep-the-generated-keys
   (let [git (path "git" "github.com" "metio")
         upstream (s/upstream! "ilo" {"README" "x\n"})]
-    (aro.git/clone! {:url (:url upstream) :dir (str git "/ilo") :layout :plain :branch "main"})
+    (aro.git/clone! (s/io) {:url (:url upstream) :dir (str git "/ilo") :layout :plain :branch "main"})
     (write! "metio/ilo.yml" (str "session_name: ilo\nworking_dir: " git "/ilo\npane_commands:\n  - alias p='git pull origin main'\nwindows:\n  - edit:\n      working_dir: " git "/ilo/gone\n      panes:\n        - clear: true\n"))
     (let [result (run (config) {})]
       (is (nil? (get-in result [:repositories "github.com:metio/ilo"])))
