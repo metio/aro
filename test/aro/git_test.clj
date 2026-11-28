@@ -6,6 +6,7 @@
             [aro.support :as s :refer [path]]
             [babashka.fs :as fs]
             [briko.process]
+            [briko.process.fake :as fake]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]))
 
@@ -23,16 +24,16 @@
 (deftest a-plain-clone-is-an-ordinary-clone
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)]
-    (is (= :cloned (git/clone! r)))
-    (is (= :plain (git/layout-on-disk (:dir r))))
+    (is (= :cloned (git/clone! (s/io) r)))
+    (is (= :plain (git/layout-on-disk (s/io) (:dir r))))
     (is (= "hello\n" (slurp (path "clones" "app" "README"))))
-    (is (= :exists (git/clone! r)))))
+    (is (= :exists (git/clone! (s/io) r)))))
 
 (deftest a-worktrees-clone-has-main-and-development
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :worktrees)]
-    (git/clone! r)
-    (is (= :worktrees (git/layout-on-disk (:dir r))))
+    (git/clone! (s/io) r)
+    (is (= :worktrees (git/layout-on-disk (s/io) (:dir r))))
     (is (= #{".git" "main" "development"} (set (map #(str (fs/file-name %)) (fs/list-dir (:dir r))))))
     (is (= "origin/main" (s/git (path "clones" "app" "main") "rev-parse" "--abbrev-ref" "@{upstream}")))
     (testing "development has no upstream"
@@ -43,10 +44,10 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (assoc (repository upstream :plain) :mirrors [(path "mirror.git")])
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/git dir "config" "--add" "remote.origin.pushurl" (:url upstream))
     (s/git dir "config" "--add" "remote.origin.pushurl" (path "mirror.git"))
-    (git/update! r)
+    (git/update! (s/io) r)
     (is (thrown? Exception (s/git dir "config" "--get-all" "remote.origin.pushurl")))
     (is (= (:url upstream) (s/git dir "remote" "get-url" "--push" "origin")))))
 
@@ -60,7 +61,7 @@
 
 (defn- mirrored [upstream layout & mirrors]
   (let [r (assoc (repository upstream layout) :mirrors (vec mirrors))]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     r))
 
 (defn- mirror-statuses [result]
@@ -71,7 +72,7 @@
     (let [upstream (s/upstream! (name layout) {"README" "hello\n"})
           mirror (bare! (str (name layout) "-mirror.git"))
           r (assoc (mirrored upstream layout mirror) :dir (path "clones" "app"))
-          result (git/sync-mirrors! r)]
+          result (git/sync-mirrors! (s/io) r)]
       (is (= [:updated] (mirror-statuses result)))
       (is (str/includes? (:message (first (:mirrors result))) "created main"))
       (is (= (head-of (:url upstream) "main") (head-of mirror "main")))
@@ -81,11 +82,11 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         mirror (bare! "mirror.git")
         r (mirrored upstream :plain mirror)]
-    (git/sync-mirrors! r)
+    (git/sync-mirrors! (s/io) r)
     (let [before (head-of mirror "main")]
       (s/push! upstream "second" {"README" "two\n"})
-      (git/update! r)
-      (let [result (git/sync-mirrors! r)]
+      (git/update! (s/io) r)
+      (let [result (git/sync-mirrors! (s/io) r)]
         (is (= [:updated] (mirror-statuses result)))
         (is (str/includes? (:message (first (:mirrors result))) (str "from " before " to " (head-of (:url upstream) "main"))))
         (is (= (head-of (:url upstream) "main") (head-of mirror "main")))))))
@@ -93,8 +94,8 @@
 (deftest a-mirror-equal-to-origin-is-left-alone
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (mirrored upstream :plain (bare! "mirror.git"))]
-    (git/sync-mirrors! r)
-    (is (= {:status :done :mirrors []} (git/sync-mirrors! r)))))
+    (git/sync-mirrors! (s/io) r)
+    (is (= {:status :done :mirrors []} (git/sync-mirrors! (s/io) r)))))
 
 (defn- commit-on-mirror! [mirror base message]
   (let [work (path (str "mirror-work-" message))]
@@ -108,10 +109,10 @@
         mirror (bare! "mirror.git")
         r (mirrored upstream :plain mirror)
         origin (head-of (:url upstream) "main")]
-    (git/sync-mirrors! r)
+    (git/sync-mirrors! (s/io) r)
     (commit-on-mirror! mirror nil "extra")
     (let [ahead (head-of mirror "main")
-          [result] (:mirrors (git/sync-mirrors! r))]
+          [result] (:mirrors (git/sync-mirrors! (s/io) r))]
       (is (= :warned (:status result)))
       (is (str/includes? (:message result) (str "its " ahead " is ahead of origin's " origin)))
       (is (= mirror (:mirror result)))
@@ -122,12 +123,12 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         mirror (bare! "mirror.git")
         r (mirrored upstream :plain mirror)]
-    (git/sync-mirrors! r)
+    (git/sync-mirrors! (s/io) r)
     (commit-on-mirror! mirror nil "theirs")
     (s/push! upstream "ours" {"src" "x\n"})
-    (git/update! r)
+    (git/update! (s/io) r)
     (let [theirs (head-of mirror "main")
-          [result] (:mirrors (git/sync-mirrors! r))]
+          [result] (:mirrors (git/sync-mirrors! (s/io) r))]
       (is (= :warned (:status result)))
       (is (str/includes? (:message result) "have diverged"))
       (is (str/includes? (:message result) theirs))
@@ -138,7 +139,7 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         good (bare! "mirror.git")
         r (mirrored upstream :plain (path "nowhere.git") good)
-        result (git/sync-mirrors! r)]
+        result (git/sync-mirrors! (s/io) r)]
     (is (= :done (:status result)))
     (is (= [:warned :updated] (mirror-statuses result)))
     (is (str/includes? (:message (first (:mirrors result))) "cannot be reached"))
@@ -151,7 +152,7 @@
         r (mirrored upstream :plain mirror)]
     (spit hook "#!/bin/sh\nexit 1\n")
     (.setExecutable (fs/file hook) true)
-    (let [[result] (:mirrors (git/sync-mirrors! r))]
+    (let [[result] (:mirrors (git/sync-mirrors! (s/io) r))]
       (is (= :warned (:status result)))
       (is (str/includes? (:message result) "pushing main to")))))
 
@@ -170,7 +171,7 @@
     (s/git (path "mirror-work-other") "push" "--quiet" "origin" "v2")
     (s/git mirror "update-ref" "-d" "refs/heads/main")
     (let [mirror-v2 (head-of mirror "refs/tags/v2")
-          result (git/sync-mirrors! r)
+          result (git/sync-mirrors! (s/io) r)
           messages (map :message (:mirrors result))]
       (is (= [:updated :updated :warned] (mirror-statuses result)))
       (is (some #(str/includes? % "pushed 2 tags") messages))
@@ -181,32 +182,32 @@
       (is (= mirror-v2 (head-of mirror "refs/tags/v2"))))))
 
 (deftest a-repository-without-mirrors-syncs-nothing
-  (is (= {:status :done :mirrors []} (git/sync-mirrors! {:dir (path "nowhere") :branch "main" :mirrors []})))
-  (is (= :missing (:status (git/sync-mirrors! {:dir (path "nowhere") :branch "main" :mirrors [(path "m.git")]})))))
+  (is (= {:status :done :mirrors []} (git/sync-mirrors! (s/io) {:dir (path "nowhere") :branch "main" :mirrors []})))
+  (is (= :missing (:status (git/sync-mirrors! (s/io) {:dir (path "nowhere") :branch "main" :mirrors [(path "m.git")]})))))
 
 (deftest a-failed-clone-leaves-nothing-behind
   (let [upstream (s/upstream! "app" {"README" "hello\n"})]
     (doseq [layout [:plain :worktrees]]
       (let [r (assoc (repository upstream layout) :branch "master" :dir (path "clones" (name layout)))]
-        (is (thrown? Exception (git/clone! r)))
-        (is (nil? (git/layout-on-disk (:dir r))))
-        (is (thrown? Exception (git/clone! r)))))))
+        (is (thrown? Exception (git/clone! (s/io) r)))
+        (is (nil? (git/layout-on-disk (s/io) (:dir r))))
+        (is (thrown? Exception (git/clone! (s/io) r)))))))
 
 (deftest a-clone-refuses-a-directory-with-files
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)]
     (fs/create-dirs (:dir r))
     (spit (path "clones" "app" "notes") "mine")
-    (is (thrown-with-msg? Exception #"is not empty" (git/clone! r)))))
+    (is (thrown-with-msg? Exception #"is not empty" (git/clone! (s/io) r)))))
 
 (deftest updating-fast-forwards-around-unrelated-local-changes
   (let [upstream (s/upstream! "app" {"README" "hello\n" "src" "one\n"})
         r (repository upstream :plain)]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (spit (path "clones" "app" "README") "edited\n")
     (spit (path "clones" "app" "scratch") "untracked\n")
     (s/push! upstream "second" {"src" "two\n"})
-    (is (= [["app" :updated]] (statuses (git/update! r))))
+    (is (= [["app" :updated]] (statuses (git/update! (s/io) r))))
     (is (= "two\n" (slurp (path "clones" "app" "src"))))
     (is (= "edited\n" (slurp (path "clones" "app" "README"))))
     (is (= "untracked\n" (slurp (path "clones" "app" "scratch"))))))
@@ -215,13 +216,13 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n" "src" "one\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (spit (path "clones" "app" "README") "edited\n")
     (spit (path "clones" "app" "src") "staged\n")
     (s/git dir "add" "src")
     (spit (path "clones" "app" "scratch") "untracked\n")
     (s/push! upstream "second" {"README" "upstream\n" "scratch" "theirs\n"})
-    (let [[result] (:checkouts (git/update! r))]
+    (let [[result] (:checkouts (git/update! (s/io) r))]
       (is (= :skipped (:status result)))
       (is (str/includes? (:message result) "README")))
     (is (= "edited\n" (slurp (path "clones" "app" "README"))))
@@ -235,10 +236,10 @@
   (let [upstream (s/upstream! "app" {"README" "a\nb\nc\nd\ne\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (spit (path "clones" "app" "README") "mine\nb\nc\nd\ne\n")
     (s/push! upstream "second" {"README" "a\nb\nc\nd\ntheirs\n"})
-    (is (= [["app" :updated]] (statuses (git/update! r))))
+    (is (= [["app" :updated]] (statuses (git/update! (s/io) r))))
     (is (= "second" (head-message dir)))
     (is (= "mine\nb\nc\nd\ntheirs\n" (slurp (path "clones" "app" "README"))))
     (is (empty? (s/git dir "stash" "list")))))
@@ -247,12 +248,12 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n" "src" "one\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (spit (path "clones" "app" "README") "stashed\n")
     (s/git dir "stash" "push" "--quiet")
     (spit (path "clones" "app" "README") "edited\n")
     (s/push! upstream "second" {"src" "two\n"})
-    (is (= [["app" :updated]] (statuses (git/update! r))))
+    (is (= [["app" :updated]] (statuses (git/update! (s/io) r))))
     (is (= "edited\n" (slurp (path "clones" "app" "README"))))
     (is (= 1 (count (str/split-lines (s/git dir "stash" "list")))))))
 
@@ -260,28 +261,28 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (spit (path "clones" "app" ".git" "info" "exclude") ".env\n")
     (spit (path "clones" "app" ".env") "secret\n")
     (s/push! upstream "second" {".env" "upstream\n"})
     (testing "a fast-forward"
-      (is (= [["app" :skipped]] (statuses (git/update! r))))
+      (is (= [["app" :skipped]] (statuses (git/update! (s/io) r))))
       (is (= "secret\n" (slurp (path "clones" "app" ".env")))))
     (testing "a rebase of own commits"
       (spit (path "clones" "app" "README") "mine\n")
       (s/git dir "commit" "--quiet" "--all" "--message" "mine")
-      (is (= [["app" :skipped]] (statuses (git/update! r))))
+      (is (= [["app" :skipped]] (statuses (git/update! (s/io) r))))
       (is (= "secret\n" (slurp (path "clones" "app" ".env")))))))
 
 (deftest updating-rebases-own-commits-and-keeps-local-changes
   (let [upstream (s/upstream! "app" {"README" "hello\n" "src" "one\n" "notes" "a\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/commit! dir "mine" {"notes" "b\n"})
     (spit (path "clones" "app" "README") "edited\n")
     (s/push! upstream "theirs" {"src" "two\n"})
-    (is (= [["app" :updated]] (statuses (git/update! r))))
+    (is (= [["app" :updated]] (statuses (git/update! (s/io) r))))
     (is (= ["mine" "theirs" "initial"] (str/split-lines (s/git dir "log" "--format=%s"))))
     (is (= "edited\n" (slurp (path "clones" "app" "README"))))
     (is (empty? (s/git dir "stash" "list")))))
@@ -290,10 +291,10 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/commit! dir "mine" {"README" "mine\n"})
     (s/push! upstream "theirs" {"README" "theirs\n"})
-    (is (= [["app" :skipped]] (statuses (git/update! r))))
+    (is (= [["app" :skipped]] (statuses (git/update! (s/io) r))))
     (is (= "mine" (head-message dir)))
     (is (= "mine\n" (slurp (path "clones" "app" "README"))))
     (is (not (fs/exists? (path "clones" "app" ".git" "rebase-merge"))))))
@@ -302,11 +303,11 @@
   (let [upstream (s/upstream! "app" {"README" "a\nb\nc\nd\ne\n" "notes" "a\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/commit! dir "mine" {"notes" "b\n"})
     (spit (path "clones" "app" "README") "mine\nb\nc\nd\ne\n")
     (s/push! upstream "theirs" {"README" "a\nb\nc\nd\ntheirs\n"})
-    (is (= [["app" :updated]] (statuses (git/update! r))))
+    (is (= [["app" :updated]] (statuses (git/update! (s/io) r))))
     (is (= ["mine" "theirs" "initial"] (str/split-lines (s/git dir "log" "--format=%s"))))
     (is (= "mine\nb\nc\nd\ntheirs\n" (slurp (path "clones" "app" "README"))))))
 
@@ -314,11 +315,11 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n" "notes" "a\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/commit! dir "mine" {"notes" "b\n"})
     (spit (path "clones" "app" "README") "edited\n")
     (s/push! upstream "theirs" {"README" "theirs\n"})
-    (is (= [["app" :skipped]] (statuses (git/update! r))))
+    (is (= [["app" :skipped]] (statuses (git/update! (s/io) r))))
     (is (= "edited\n" (slurp (path "clones" "app" "README"))))
     (is (= "mine" (head-message dir)))))
 
@@ -326,35 +327,35 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/git dir "switch" "--quiet" "--create" "feature")
     (s/push! upstream "theirs" {"src" "x\n"})
-    (is (= [["app" :skipped]] (statuses (git/update! r))))))
+    (is (= [["app" :skipped]] (statuses (git/update! (s/io) r))))))
 
 (deftest updating-a-worktrees-clone-moves-both-worktrees
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :worktrees)]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/push! upstream "theirs" {"src" "x\n"})
-    (is (= #{["main" :updated] ["development" :updated]} (set (statuses (git/update! r)))))
+    (is (= #{["main" :updated] ["development" :updated]} (set (statuses (git/update! (s/io) r)))))
     (is (= "theirs" (head-message (path "clones" "app" "development"))))
     (is (= "theirs" (head-message (path "clones" "app" "main"))))))
 
 (deftest updating-an-up-to-date-clone-is-current
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)]
-    (git/clone! r)
-    (is (= [["app" :current]] (statuses (git/update! r))))))
+    (git/clone! (s/io) r)
+    (is (= [["app" :current]] (statuses (git/update! (s/io) r))))))
 
 (deftest updating-a-missing-clone-reports-it
-  (is (= :missing (:status (git/update! {:dir (path "nowhere") :branch "main"})))))
+  (is (= :missing (:status (git/update! (s/io) {:dir (path "nowhere") :branch "main"})))))
 
 (deftest a-failing-fetch-fails
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (fs/delete-tree (:url upstream))
-    (is (= :failed (:status (git/update! r))))))
+    (is (= :failed (:status (git/update! (s/io) r))))))
 
 (deftest updating-skips-submodules-the-clone-never-initialized
   (let [lib (s/upstream! "lib" {"README" "lib\n"})
@@ -362,27 +363,27 @@
         r (repository upstream :plain)]
     (s/git (:work upstream) "-c" "protocol.file.allow=always" "submodule" "add" "--quiet" (:url lib) "plugin")
     (s/push! upstream "add the plugin" {})
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/git (:dir r) "config" "fetch.recurseSubmodules" "on-demand")
     (s/push! lib "change the plugin" {"README" "lib 2\n"})
     (s/git (path "app-work" "plugin") "pull" "--quiet" "origin" "main")
     (s/push! upstream "move the plugin" {})
-    (is (= :done (:status (git/update! r))))
+    (is (= :done (:status (git/update! (s/io) r))))
     (is (= "move the plugin" (head-message (:dir r))))))
 
 (deftest switching-to-worktrees-moves-the-checkout-as-it-is
   (let [upstream (s/upstream! "app" {"README" "hello\n" ".gitignore" "build/\n" "src" "one\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (spit (path "clones" "app" "README") "edited\n")
     (spit (path "clones" "app" "src") "staged\n")
     (s/git dir "add" "src")
     (spit (path "clones" "app" "scratch") "untracked\n")
     (fs/create-dirs (path "clones" "app" "build"))
     (spit (path "clones" "app" "build" "out") "ignored\n")
-    (is (= (path "clones" "app" "main") (git/to-worktrees! dir "main")))
-    (is (= :worktrees (git/layout-on-disk dir)))
+    (is (= (path "clones" "app" "main") (git/to-worktrees! (s/io) dir "main")))
+    (is (= :worktrees (git/layout-on-disk (s/io) dir)))
     (let [main (path "clones" "app" "main")]
       (is (= "edited\n" (slurp (path "clones" "app" "main" "README"))))
       (is (= "untracked\n" (slurp (path "clones" "app" "main" "scratch"))))
@@ -395,12 +396,12 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n" "src" "one\n"})
         r (repository upstream :worktrees)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (spit (path "clones" "app" "main" "README") "edited\n")
     (spit (path "clones" "app" "main" "src") "staged\n")
     (s/git (path "clones" "app" "main") "add" "src")
-    (is (= dir (git/to-plain! dir "main")))
-    (is (= :plain (git/layout-on-disk dir)))
+    (is (= dir (git/to-plain! (s/io) dir "main")))
+    (is (= :plain (git/layout-on-disk (s/io) dir)))
     (is (= "main" (s/git dir "branch" "--show-current")))
     (is (= #{"M  src" " M README"} (set (str/split-lines (s/git dir "status" "--porcelain")))))
     (is (= "development" (s/git dir "branch" "--list" "development" "--format=%(refname:short)")))
@@ -410,9 +411,9 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :worktrees)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (spit (path "clones" "app" "development" "README") "work in progress\n")
-    (is (thrown? Exception (git/to-plain! dir "main")))
+    (is (thrown? Exception (git/to-plain! (s/io) dir "main")))
     (is (= "work in progress\n" (slurp (path "clones" "app" "development" "README"))))))
 
 (deftest switching-to-plain-refuses-detached-worktrees-with-their-own-commits
@@ -420,52 +421,52 @@
         r (repository upstream :worktrees)
         dir (path "clones" "app")
         development (path "clones" "app" "development")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/git development "checkout" "--quiet" "--detach")
     (spit (path "clones" "app" "development" "README") "mine\n")
     (s/git development "commit" "--quiet" "--all" "--message" "mine")
     (let [commit (s/git development "rev-parse" "HEAD")]
-      (is (thrown? Exception (git/to-plain! dir "main")))
+      (is (thrown? Exception (git/to-plain! (s/io) dir "main")))
       (is (= commit (s/git development "rev-parse" "HEAD"))))))
 
 (deftest switching-to-plain-refuses-other-worktrees-with-ignored-files
   (let [upstream (s/upstream! "app" {"README" "hello\n" ".gitignore" "secret\n"})
         r (repository upstream :worktrees)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (spit (path "clones" "app" "main" "secret") "kept\n")
     (spit (path "clones" "app" "development" "secret") "only copy\n")
-    (is (thrown-with-msg? Exception #"development: !! secret" (git/to-plain! dir "main")))
-    (is (= :worktrees (git/layout-on-disk dir)))
+    (is (thrown-with-msg? Exception #"development: !! secret" (git/to-plain! (s/io) dir "main")))
+    (is (= :worktrees (git/layout-on-disk (s/io) dir)))
     (is (= "only copy\n" (slurp (path "clones" "app" "development" "secret"))))
     (testing "the kept worktree's ignored files stay with the plain clone"
       (fs/delete (path "clones" "app" "development" "secret"))
-      (git/to-plain! dir "main")
+      (git/to-plain! (s/io) dir "main")
       (is (= "kept\n" (slurp (path "clones" "app" "secret")))))))
 
 (deftest switching-back-and-forth-round-trips
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
-    (git/to-worktrees! dir "main")
-    (git/to-plain! dir "main")
-    (git/to-worktrees! dir "main")
-    (is (= :worktrees (git/layout-on-disk dir)))
+    (git/clone! (s/io) r)
+    (git/to-worktrees! (s/io) dir "main")
+    (git/to-plain! (s/io) dir "main")
+    (git/to-worktrees! (s/io) dir "main")
+    (is (= :worktrees (git/layout-on-disk (s/io) dir)))
     (s/push! upstream "theirs" {"src" "x\n"})
-    (is (= #{["main" :updated] ["development" :updated]} (set (statuses (git/update! (assoc r :layout :worktrees))))))))
+    (is (= #{["main" :updated] ["development" :updated]} (set (statuses (git/update! (s/io) (assoc r :layout :worktrees))))))))
 
 (deftest maintenance-runs-the-tasks-of-the-schedule
   (let [upstream (s/upstream! "app" {"README" "hello\n"})]
     (doseq [layout [:plain :worktrees]]
       (let [r (assoc (repository upstream layout) :dir (path "clones" (name layout)))]
-        (git/clone! r)
-        (is (= :done (:status (git/maintain! r "hourly"))))
+        (git/clone! (s/io) r)
+        (is (= :done (:status (git/maintain! (s/io) r "hourly"))))
         (testing (str "the hourly commit-graph task ran in the " (name layout) " layout")
           (is (fs/exists? (path "clones" (name layout) ".git" "objects" "info" "commit-graphs"))))
         (testing (str "the hourly run fetches nothing in the " (name layout) " layout")
           (is (= "" (s/git (:dir r) "for-each-ref" "refs/prefetch"))))))
-    (is (= :missing (:status (git/maintain! (assoc (repository upstream :plain) :dir (path "nowhere")) "daily"))))))
+    (is (= :missing (:status (git/maintain! (s/io) (assoc (repository upstream :plain) :dir (path "nowhere")) "daily"))))))
 
 (defn- branches [dir]
   (set (str/split-lines (s/git dir "for-each-ref" "--format=%(refname:short)" "refs/heads"))))
@@ -475,7 +476,7 @@
         r (repository upstream :plain)
         dir (path "clones" "app")
         work (:work upstream)]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/git dir "branch" "merged")
     (s/git dir "branch" "development")
     (s/git dir "switch" "--quiet" "-c" "wip")
@@ -491,10 +492,10 @@
     (s/git dir "fetch" "--quiet" "--prune" "origin")
     (testing "a dry run deletes nothing"
       (let [before (branches dir)
-            result (git/prune-branches! r true)]
+            result (git/prune-branches! (s/io) r true)]
         (is (= #{"merged" "landed"} (set (:deleted result))))
         (is (= before (branches dir)))))
-    (let [result (git/prune-branches! r false)]
+    (let [result (git/prune-branches! (s/io) r false)]
       (is (= #{"merged" "landed"} (set (:deleted result))))
       (is (= [{:branch "abandoned" :message "its upstream is gone and it holds 1 commit origin/main lacks"}] (:kept result)))
       (is (= #{"main" "development" "current" "wip" "abandoned"} (branches dir))))))
@@ -503,10 +504,10 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/git dir "branch" "merged")
     (s/git dir "worktree" "add" "--quiet" "-b" "feat" (path "clones" "app-feat"))
-    (let [result (git/prune-branches! r false)]
+    (let [result (git/prune-branches! (s/io) r false)]
       (is (= ["merged"] (:deleted result)))
       (is (= #{"main" "feat"} (branches dir))))))
 
@@ -515,20 +516,20 @@
         r (repository upstream :plain)
         dir (path "clones" "app")
         gone (path "elsewhere" "app-merged")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/git dir "worktree" "add" "--quiet" "-b" "merged" gone)
     (fs/delete-tree gone)
-    (is (= ["merged"] (:deleted (git/prune-branches! r false))))
+    (is (= ["merged"] (:deleted (git/prune-branches! (s/io) r false))))
     (is (= #{"main"} (branches dir)))))
 
 (deftest pruning-keeps-the-branches-of-every-worktree
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :worktrees)
         gd (path "clones" "app" ".git")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/git (path "clones" "app" "main") "worktree" "add" "--quiet" "-b" "feature" (path "clones" "app" "feature"))
     (s/git (path "clones" "app" "main") "branch" "stale")
-    (is (= ["stale"] (:deleted (git/prune-branches! r false))))
+    (is (= ["stale"] (:deleted (git/prune-branches! (s/io) r false))))
     (is (= #{"main" "development" "feature"} (branches gd)))))
 
 (defn- current-branch [dir]
@@ -537,9 +538,12 @@
 (defn- switched [result]
   (mapv #(select-keys % [:status :branch :message]) (:switches result)))
 
-(defn- prune-switching [r & {:as opts}]
-  (binding [git/*processes* (constantly [])]
-    (apply git/prune-branches! r (:dry-run opts false) (mapcat identity (merge {:switch-merged true} (dissoc opts :dry-run))))))
+(defn- prune-switching
+  "Prunes `r` with :switch-merged and no running process holding a
+  checkout; `opts` are prune-branches! options plus :dry-run."
+  [r & {:as opts}]
+  (apply git/prune-branches! (s/io {:processes (constantly [])}) r (:dry-run opts false)
+         (mapcat identity (merge {:switch-merged true} (dissoc opts :dry-run)))))
 
 (defn- merged-feature!
   "A clone in `layout` whose checkout `at` is on `feat`, which origin merged
@@ -548,7 +552,7 @@
   [& {:keys [layout at merge upstream] :or {layout :plain merge :merge-commit}}]
   (let [up (s/upstream! "app" {"README" "hello\n"})
         r (repository up layout)
-        _ (git/clone! r)
+        _ (git/clone! (s/io) r)
         dir (if at (path "clones" "app" at) (:dir r))
         work (:work up)]
     (s/git dir "switch" "--quiet" "-c" "feat")
@@ -570,7 +574,7 @@
         dir (:dir r)]
     (spit (path "clones" "app" "notes") "mine\n")
     (testing "without the option the checked-out branch stays"
-      (is (= [] (:switches (git/prune-branches! r false))))
+      (is (= [] (:switches (git/prune-branches! (s/io) r false))))
       (is (= "feat" (current-branch dir))))
     (testing "a dry run changes nothing"
       (let [result (prune-switching r :dry-run true)]
@@ -604,10 +608,10 @@
   (let [up (s/upstream! "app" {"README" "hello\n"})
         r (repository up :plain)
         dir (:dir r)]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/git dir "switch" "--quiet" "-c" "fresh" "--track" "origin/main")
     (s/push! up "after" {"after" "y\n"})
-    (git/update! r)
+    (git/update! (s/io) r)
     (is (= (s/git dir "rev-parse" "origin/main") (s/git dir "rev-parse" "fresh")))
     (let [result (prune-switching r)]
       (is (= [] (:switches result)))
@@ -668,13 +672,11 @@
         processes [{:pid 1 :command "bash" :cwd dir}
                    {:pid 2 :command "nvim" :cwd (path "clones" "app" "sub")}
                    {:pid 3 :command "hugo" :cwd (path "clones" "app-other")}]]
-    (binding [git/*processes* (constantly processes)]
-      (is (= [{:status :skipped :branch "feat" :message "app stays on feat, which origin merged: nvim (2) runs in it"}]
-             (switched (git/prune-branches! r false :switch-merged true)))))
+    (is (= [{:status :skipped :branch "feat" :message "app stays on feat, which origin merged: nvim (2) runs in it"}]
+           (switched (git/prune-branches! (s/io {:processes (constantly processes)}) r false :switch-merged true))))
     (testing "without a process list the checkout counts as in use"
-      (binding [git/*processes* (constantly nil)]
-        (is (= "app stays on feat, which origin merged: the running processes cannot be listed"
-               (:message (first (:switches (git/prune-branches! r false :switch-merged true))))))))
+      (is (= "app stays on feat, which origin merged: the running processes cannot be listed"
+             (:message (first (:switches (git/prune-branches! (s/io {:processes (constantly nil)}) r false :switch-merged true)))))))
     (is (= "feat" (current-branch dir)))))
 
 (deftest switching-waits-for-the-quiet-period
@@ -690,31 +692,44 @@
 (deftest updating-keeps-ignored-files-whose-names-git-quotes
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (spit (path "clones" "app" ".git" "info" "exclude") "*.env\n")
     (spit (path "clones" "app" "ä.env") "secret\n")
     (s/push! upstream "second" {"ä.env" "upstream\n"})
-    (is (= [["app" :skipped]] (statuses (git/update! r))))
+    (is (= [["app" :skipped]] (statuses (git/update! (s/io) r))))
     (is (= "secret\n" (slurp (path "clones" "app" "ä.env"))))))
+
+(defn- recording-runner
+  "A briko.process runner that runs programs on this host and adds the argv
+  and options of each run to the atom `seen`."
+  [seen]
+  (reify briko.process/Runner
+    (-run [_ argv opts]
+      (swap! seen conj [argv opts])
+      (briko.process/-run briko.process/local-runner argv opts))
+    (-start [_ argv opts]
+      (briko.process/-start briko.process/local-runner argv opts))))
 
 (deftest the-ssh-default-yields-to-a-configured-ssh-command
   (let [plain (assoc (repository (s/upstream! "plain" {"README" "hello\n"}) :plain) :dir (path "clones" "plain"))
-        keyed (assoc (repository (s/upstream! "keyed" {"README" "hello\n"}) :plain) :dir (path "clones" "keyed"))]
-    (git/clone! plain)
-    (git/clone! keyed)
+        keyed (assoc (repository (s/upstream! "keyed" {"README" "hello\n"}) :plain) :dir (path "clones" "keyed"))
+        ssh-command (fn [dir]
+                      (let [seen (atom [])]
+                        ;; an empty :env keeps the host's own GIT_SSH_COMMAND or GIT_SSH from deciding
+                        (git/fetch! (s/io {:runner (recording-runner seen) :env {}}) dir)
+                        (get-in (last @seen) [1 :extra-env "GIT_SSH_COMMAND"])))]
+    (git/clone! (s/io) plain)
+    (git/clone! (s/io) keyed)
     (s/git (:dir keyed) "config" "core.sshCommand" "ssh -i ~/.ssh/deploy")
-    ;; the host's own GIT_SSH_COMMAND or GIT_SSH would decide both
-    (with-redefs [git/getenv (constantly nil)]
-      (is (= "ssh -o BatchMode=yes" (get (#'git/environment ["-C" (:dir plain) "fetch"]) "GIT_SSH_COMMAND"))
-          "without a configured command, a run without a terminal must not prompt")
-      (is (nil? (get (#'git/environment ["-C" (:dir keyed) "fetch"]) "GIT_SSH_COMMAND"))
-          "the repository's core.sshCommand is used"))))
+    (is (= "ssh -o BatchMode=yes" (ssh-command (:dir plain)))
+        "without a configured command, a run without a terminal must not prompt")
+    (is (nil? (ssh-command (:dir keyed))) "the repository's core.sshCommand is used")))
 
 (deftest pruning-reads-branches-a-tag-shares-a-name-with
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)
         dir (path "clones" "app")]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (s/git dir "branch" "topic")
     (s/git dir "tag" "topic")
     (s/git dir "switch" "--quiet" "-c" "shadow")
@@ -725,7 +740,7 @@
     (s/git dir "tag" "shadow")
     (s/git dir "switch" "--quiet" "main")
     (s/git dir "fetch" "--quiet" "--prune" "origin")
-    (let [result (git/prune-branches! r false)]
+    (let [result (git/prune-branches! (s/io) r false)]
       (is (= ["topic"] (:deleted result)) "the merged branch goes although tag topic exists")
       (is (= ["shadow"] (map :branch (:kept result))) "the gone branch is reported, not thrown on"))))
 
@@ -734,47 +749,62 @@
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)
         dir (str (fs/path (:work upstream) "vendor/some/rather/long/directory/name/for/generated/sources"))]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (fs/create-dirs dir)
     (dotimes [i 25000] (spit (str dir "/generated-source-file-number-" i ".txt") "x"))
     (s/push! upstream "generated" {})
-    (is (= [["app" :updated]] (statuses (git/update! r))))))
+    (is (= [["app" :updated]] (statuses (git/update! (s/io) r))))))
 
 (deftest an-incoming-name-is-not-read-as-a-pattern
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
         r (repository upstream :plain)]
-    (git/clone! r)
+    (git/clone! (s/io) r)
     (spit (path "clones" "app" ".git" "info" "exclude") "a.env\n")
     (spit (path "clones" "app" "a.env") "secret\n")
     (s/push! upstream "second" {"[ab].env" "upstream\n"})
-    (is (= [["app" :updated]] (statuses (git/update! r))) "a.env is not in the way of [ab].env")
+    (is (= [["app" :updated]] (statuses (git/update! (s/io) r))) "a.env is not in the way of [ab].env")
     (is (= "secret\n" (slurp (path "clones" "app" "a.env"))))))
 
-(deftest a-git-call-reads-end-of-file-on-stdin
-  (let [{:keys [exit out]} (git/git "hash-object" "--stdin")]
-    (is (zero? exit))
-    (is (= "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391" (str/trim out)))))
+(def ^:private no-lookup
+  "An :env naming an ssh command, so briko.git asks git for no
+  core.sshCommand and a scripted runner sees only aro's own calls."
+  {"GIT_SSH_COMMAND" "ssh"})
 
-(deftest a-git-call-has-no-deadline-and-bounded-output
-  (let [seen (atom nil)]
-    (with-redefs [briko.process/run (fn [argv opts] (reset! seen [argv opts]) {:exit 0 :out "" :err ""})]
-      (git/git "status"))
-    (is (= ["git" "status"] (first @seen)))
-    (is (= :none (:timeout-ms (second @seen))))
-    (is (= (:max-out-bytes git/output-limits) (:max-out-bytes (second @seen))))
-    (is (= :tail (:err-keep (second @seen))))))
+(deftest every-git-call-goes-through-the-runner-of-io
+  (let [runner (fake/runner [[(fn [_] true) {:exit 0 :out ""}]])
+        dir (path "plain")]
+    (fs/create-dirs (path "plain" ".git"))
+    (is (= [] (git/local-work {:runner runner :env no-lookup} dir)))
+    (is (= #{["git" "--git-dir" (str (fs/path dir ".git")) "config" "--bool" "core.bare"]
+             ["git" "-C" dir "status" "--porcelain"]
+             ["git" "-C" dir "for-each-ref" "refs/stash"]
+             ["git" "-C" dir "rev-list" "--exclude=refs/prefetch/*" "--exclude=refs/stash" "--all" "--not" "--remotes"]}
+           (set (map :argv (fake/calls runner)))))
+    (testing "with briko.git's defaults: no deadline, stdin closed, never prompting"
+      (let [opts (:opts (first (fake/calls runner)))]
+        (is (= :none (:timeout-ms opts)))
+        (is (nil? (:in opts)))
+        (is (= "0" (get-in opts [:extra-env "GIT_TERMINAL_PROMPT"])))))))
 
-(deftest a-git-call-whose-output-overruns-its-limit-fails
+(deftest a-git-answer-cut-at-its-limit-counts-as-failed
+  (let [runner (fake/runner [[(fn [_] true) {:exit 0 :out "M README\n" :out-truncated? true}]])
+        dir (path "plain")]
+    (fs/create-dirs (path "plain" ".git"))
+    (is (= [(str "git status fails in " dir ": the output of git exceeds its limit")
+            "git for-each-ref fails: the output of git exceeds its limit"
+            "git rev-list fails: the output of git exceeds its limit"]
+           (git/local-work {:runner runner :env no-lookup} dir)))))
+
+(deftest a-git-command-that-fails-names-only-its-subcommand
+  (let [runner (fake/runner [[(fn [_] true) {:exit 128 :err "fatal: not a git repository"}]])]
+    (fs/create-dirs (path "app" ".git"))
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"^git worktree failed with exit 128: fatal: not a git repository$"
+                          (git/worktrees {:runner runner :env no-lookup} (path "app"))))))
+
+(deftest a-mirror-git-would-read-as-an-option-is-never-used
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
-        {:keys [exit err]} (git/git-with {:max-out-bytes 8} "--git-dir" (:url upstream) "log" "--format=%H")]
-    (is (not (zero? exit)))
-    (is (str/includes? err "exceeds 8 bytes"))))
-
-(deftest a-git-call-past-its-deadline-answers-124
-  (let [upstream (s/upstream! "app" {"README" "hello\n"})
-        hook (str (fs/path (:url upstream) "hooks" "pre-receive"))]
-    (spit hook "#!/bin/sh\nsleep 30\n")
-    (fs/set-posix-file-permissions hook "rwxr-xr-x")
-    (s/commit! (:work upstream) "second" {"b" "b\n"})
-    (let [{:keys [exit]} (git/git-with {:timeout-ms 500} "-C" (:work upstream) "push" "--quiet" "origin" "main")]
-      (is (= 124 exit)))))
+        r (assoc (repository upstream :plain) :mirrors ["--upload-pack=touch pwned"])]
+    (git/clone! (s/io) r)
+    (is (= [{:status :warned :mirror "--upload-pack=touch pwned"
+             :message "--upload-pack=touch pwned cannot be reached: it starts with -, which git reads as an option"}]
+           (:mirrors (git/sync-mirrors! (s/io) r))))))

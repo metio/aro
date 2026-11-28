@@ -7,6 +7,7 @@
             [aro.support :as s :refer [path]]
             [babashka.fs :as fs]
             [briko.inventory :as inventory]
+            [briko.process.fake :as fake]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]))
 
@@ -28,16 +29,16 @@
         repositories (mapv (fn [name upstream] {:id name :url (:url upstream) :dir (path "clones" name) :layout :plain :branch "main"})
                            ["a" "b" "c"] upstreams)
         cloned #(set (filter (fn [name] (fs/exists? (path "clones" name ".git"))) ["a" "b" "c"]))]
-    (is (main/clone-all! repositories 2 nil))
+    (is (main/clone-all! (s/io) repositories 2 nil))
     (is (= #{"a" "b"} (cloned)))
-    (is (main/clone-all! repositories 2 nil))
+    (is (main/clone-all! (s/io) repositories 2 nil))
     (is (= #{"a" "b" "c"} (cloned)))))
 
 (deftest cloning-waits-the-delay-between-two-clones
   (let [repositories (mapv (fn [name] {:id name :url (:url (s/upstream! name {"README" "hello\n"})) :dir (path "clones" name) :layout :plain :branch "main"})
                            ["a" "b" "c"])
         sleeps (atom [])]
-    (is (main/clone-all! repositories nil 30 :sleep! #(swap! sleeps conj %)))
+    (is (main/clone-all! (s/io) repositories nil 30 :sleep! #(swap! sleeps conj %)))
     (is (= [30 30] @sleeps))))
 
 (deftest a-failing-source-keeps-its-previous-records
@@ -46,15 +47,15 @@
                 :sources [{:id "a" :github {:org "a"}} {:id "b" :github {:org "b"}}]}
         old {:host "github.com" :path "b/old" :name "old" :namespace "b" :default-branch "main" :archived false :fork false :topics []}]
     (inventory/write! (:inventory config) {:header "" :sources {"b" [old]}})
-    (is (false? (main/fetch! config [] :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
-                                                         [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]
-                                                         "https://api.github.com/orgs/b/repos?type=all&per_page=100&page=1"
-                                                         (ex-info "down" {})}))))
+    (is (false? (main/fetch! (s/io) config [] :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
+                                                                [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]
+                                                                "https://api.github.com/orgs/b/repos?type=all&per_page=100&page=1"
+                                                                (ex-info "down" {})}))))
     (is (= {"a" ["a/x"] "b" ["b/old"]} (update-vals (:sources (inventory/read-file (:inventory config))) #(map :path %))))
     (is (= (str (path "inventory.edn") "\n") (slurp (path "hook"))))))
 
 (deftest unknown-sources-are-refused
-  (is (thrown-with-msg? Exception #"unknown sources: c" (main/fetch! {:sources [{:id "a"}]} ["c"]))))
+  (is (thrown-with-msg? Exception #"unknown sources: c" (main/fetch! (s/io) {:sources [{:id "a"}]} ["c"]))))
 
 (deftest options-follow-the-command-and-its-arguments
   (is (= {:args ["generate"] :opts {:config "c" :out "o" :jobs 4}} (main/parse ["--config" "c" "generate" "--out" "o"])))
@@ -78,40 +79,40 @@
 
 (deftest updating-syncs-mirrors-only-with-push-mirrors
   (let [{:keys [upstream mirror repository]} (with-mirror "app")]
-    (git/clone! repository)
-    (is (main/update-all! {} [repository] 1))
+    (git/clone! (s/io) repository)
+    (is (main/update-all! (s/io) {} [repository] 1))
     (is (= "" (branches-of mirror)))
-    (is (main/update-all! {:push-mirrors false} [repository] 1))
+    (is (main/update-all! (s/io) {:push-mirrors false} [repository] 1))
     (is (= "" (branches-of mirror)))
     (s/push! upstream "second" {"README" "two\n"})
-    (is (main/update-all! {:push-mirrors true} [repository] 1))
+    (is (main/update-all! (s/io) {:push-mirrors true} [repository] 1))
     (is (= (s/git (:url upstream) "rev-parse" "main") (s/git mirror "rev-parse" "main")))))
 
 (deftest the-mirror-command-fetches-and-syncs
   (let [{:keys [upstream mirror repository]} (with-mirror "app")
         plain {:id "plain" :url (:url (s/upstream! "plain" {"README" "x\n"})) :dir (path "clones" "plain") :layout :plain :branch "main" :mirrors []}
         missing (assoc repository :id "missing" :dir (path "clones" "missing"))]
-    (git/clone! repository)
-    (git/clone! plain)
+    (git/clone! (s/io) repository)
+    (git/clone! (s/io) plain)
     (s/push! upstream "second" {"README" "two\n"})
-    (is (main/mirror-all! [repository plain missing] 2))
+    (is (main/mirror-all! (s/io) [repository plain missing] 2))
     (is (= (s/git (:url upstream) "rev-parse" "main") (s/git mirror "rev-parse" "main")))
     (testing "a mirror that cannot be synced is a warning"
-      (is (main/mirror-all! [(update repository :mirrors conj (path "nowhere.git"))] 1)))
+      (is (main/mirror-all! (s/io) [(update repository :mirrors conj (path "nowhere.git"))] 1)))
     (testing "a failed fetch fails"
       (s/git (path "clones" "plain") "remote" "set-url" "origin" (path "gone.git"))
-      (is (false? (main/mirror-all! [(assoc repository :dir (path "clones" "plain"))] 1))))))
+      (is (false? (main/mirror-all! (s/io) [(assoc repository :dir (path "clones" "plain"))] 1))))))
 
 (deftest listing-directories-prints-every-checkout-once
   (let [plain {:id "plain" :url (:url (s/upstream! "plain" {"README" "x\n"})) :dir (path "clones" "plain") :layout :plain :branch "main"}
         trees {:id "trees" :url (:url (s/upstream! "trees" {"README" "y\n"})) :dir (path "clones" "trees") :layout :worktrees :branch "main"}
         missing {:id "missing" :url "nowhere" :dir (path "clones" "missing") :layout :plain :branch "main"}
         canonical #(str (fs/canonicalize %))]
-    (git/clone! plain)
-    (git/clone! trees)
+    (git/clone! (s/io) plain)
+    (git/clone! (s/io) trees)
     (s/git (:dir plain) "worktree" "add" "--quiet" "-b" "topic" (path "clones" "plain-topic"))
     (fs/create-sym-link (path "link") (path "clones"))
-    (let [out (with-out-str (is (main/list-dirs! [plain trees missing (assoc plain :id "again" :dir (path "link" "plain"))])))]
+    (let [out (with-out-str (is (main/list-dirs! (s/io) [plain trees missing (assoc plain :id "again" :dir (path "link" "plain"))])))]
       (is (= (sort (map canonical [(path "clones" "plain") (path "clones" "plain-topic")
                                    (path "clones" "trees" "main") (path "clones" "trees" git/development)]))
              (str/split-lines out))))))
@@ -140,9 +141,34 @@
     (let [config {:inventory (path "inventory.edn") :hooks {:fetched hook}
                   :sources [{:id "a" :github {:org "a"}}]}]
       (binding [*out* (java.io.StringWriter.) *err* (java.io.StringWriter.)]
-        (is (false? (main/fetch! config [] :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
-                                                             [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]})))
+        (is (false? (main/fetch! (s/io) config [] :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
+                                                                    [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]})))
             (pr-str hook))))))
+
+(deftest the-fetched-hook-runs-through-the-runner-of-io
+  (let [runner (fake/runner [[(fn [_] true) {:exit 0 :out "pushed\n"}]])
+        config {:inventory (path "inventory.edn") :hooks {:fetched ["commit-and-push" "{inventory}" "{unknown}"]}
+                :sources [{:id "a" :github {:org "a"}}]}
+        out (java.io.StringWriter.)]
+    (binding [*out* out]
+      (is (true? (main/fetch! (s/io {:runner runner}) config []
+                              :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
+                                                 [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]})))))
+    (is (= [["commit-and-push" (path "inventory.edn") "{unknown}"]] (mapv :argv (fake/calls runner)))
+        "known placeholders are replaced, unknown ones stay")
+    (is (= {:timeout-ms :none :in nil :inherit-err? true}
+           (select-keys (:opts (first (fake/calls runner))) [:timeout-ms :in :inherit-err?])))
+    (is (str/ends-with? (str out) "pushed\n") "the hook's stdout is printed")))
+
+(deftest a-hook-that-cannot-start-fails-the-fetch
+  (let [runner (fake/runner [[(fn [_] true) (fake/not-launched)]])
+        config {:inventory (path "inventory.edn") :hooks {:fetched ["no-such-hook"]}
+                :sources [{:id "a" :github {:org "a"}}]}
+        err (java.io.StringWriter.)]
+    (binding [*out* (java.io.StringWriter.) *err* err]
+      (is (false? (main/fetch! (s/io {:runner runner}) config []
+                               :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1" []})))))
+    (is (str/includes? (str err) "[ERROR] the fetched hook cannot run: no-such-hook cannot be started"))))
 
 (deftest a-missing-command-fails
   (binding [*out* (java.io.StringWriter.) *err* (java.io.StringWriter.)]
@@ -190,7 +216,7 @@
   (let [config {:inventory (path "inventory.edn") :sources [{:id "a" :github {:org "a"}}]}]
     (binding [*out* (java.io.StringWriter.) *err* (java.io.StringWriter.)]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #":topics"
-                            (main/fetch! config [] :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
+                            (main/fetch! (s/io) config [] :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
                                                                      [{:name "x" :full_name "a/x" :default_branch "main" :topics [1]}]})))))
     (is (not (fs/exists? (path "inventory.edn"))))))
 

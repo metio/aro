@@ -4,7 +4,8 @@
 (ns aro.compare
   "Comparing what aro would generate with the sessions and workspaces on
   disk and the clones they point at, and turning every difference into the
-  override that removes it."
+  override that removes it. `compare-all` takes `io` first, the map aro.git
+  describes, to read the layout of each clone."
   (:require [aro.forge :as forge]
             [aro.git :as git]
             [aro.model :as model]
@@ -25,10 +26,15 @@
                        :else %)
                  x))
 
-(defn- expand-home [s]
+(defn- expand-home
+  "`s` with ${HOME} replaced by the home directory; nil for nil."
+  [s]
   (some-> s (str/replace "${HOME}" (paths/home))))
 
-(defn- canonical [dir]
+(defn- canonical
+  "The canonical path of `dir`, ${HOME} expanded and trailing slashes
+  dropped, or nil for a blank one."
+  [dir]
   (when-not (str/blank? dir)
     (str (fs/canonicalize (str/replace (expand-home dir) #"/+$" "")))))
 
@@ -42,7 +48,10 @@
             [(str (fs/relativize airmux-dir file))
              (plain (yaml/parse-string (slurp (str file)) :keywords false))]))))
 
-(defn- session-dir [session]
+(defn- session-dir
+  "The canonical directory `session` works in: its working_dir, else its
+  root."
+  [session]
   (canonical (or (get session "working_dir") (get session "root"))))
 
 (defn- repository-of
@@ -52,13 +61,18 @@
   (when-let [dir (session-dir session)]
     (or (by-dir dir) (by-dir (some-> (fs/parent dir) str)))))
 
-(defn- key-differences [generated existing]
+(defn- key-differences
+  "The keys whose values differ between the `generated` and the `existing`
+  session, with the existing values, in key order."
+  [generated existing]
   (into (array-map)
         (for [k (distinct (concat (keys generated) (keys existing)))
               :when (not= (get generated k) (get existing k))]
           [k (get existing k)])))
 
-(defn- normalized-folders [workspace]
+(defn- normalized-folders
+  "The canonical paths of the folders of `workspace`."
+  [workspace]
   (set (keep #(canonical (get % "path")) (get workspace "folders"))))
 
 (defn read-toml-repositories
@@ -93,10 +107,14 @@
        (mapcat #(keep (fn [k] (get % k)) ["working_dir" "root"]))
        (filter string?)))
 
-(defn- mentions? [value dirs]
+(defn- mentions?
+  "Whether `value` refers to one of `dirs`."
+  [value dirs]
   (some (fn [dir] (some #(= dir %) (referenced-dirs {"x" value}))) dirs))
 
-(defn- with-overrides [config overrides]
+(defn- with-overrides
+  "`config` with `overrides` merged into its :repositories, per id."
+  [config overrides]
   (update config :repositories #(merge-with merge % overrides)))
 
 (defn- everything
@@ -111,7 +129,10 @@
     (cond (= working dir) :plain
           (= (some-> working fs/parent str) dir) :worktrees)))
 
-(defn- toml-overrides [repositories toml]
+(defn- toml-overrides
+  "The :dir and :branch overrides by id that make `repositories` match the
+  `toml` data, where they differ."
+  [repositories toml]
   (into {}
         (for [r repositories
               :let [entry (get toml (:id r))
@@ -127,12 +148,12 @@
   "The layout of each clone as the disk shows it, else as the TOML data
   states it, else as its existing session implies it, where that differs
   from what the config gives it."
-  [repositories toml matched]
+  [io repositories toml matched]
   (into {}
         (for [r repositories
               :let [entry (get toml (:id r))
                     session (some-> (first (get matched (:id r))) val)
-                    on-disk (git/layout-on-disk (:dir r))
+                    on-disk (git/layout-on-disk io (:dir r))
                     layout (or on-disk
                                (when entry (if (false? (:worktrees entry)) :plain :worktrees))
                                (when session (shape-layout session (canonical (:dir r)))))]
@@ -178,7 +199,7 @@
   {:report [[status text]] :repositories {id override} :groups {id change}
   :sessions {path session} :add [addition]}: the config changes after which
   aro would generate what is on disk."
-  [config sources toml]
+  [io config sources toml]
   (let [report (atom [])
         existing (read-sessions (:airmux-dir config))
         visible-ids (set (map :id (model/repositories config sources)))
@@ -190,7 +211,7 @@
                             (do (swap! report conj [:hidden (str (str/join ", " (map key (get matched id))) " is for " id ", which is archived or a fork")])
                                 [id {:include true}])))
         relevant (filter #(or (visible-ids (:id %)) (includes (:id %))) all-1)
-        layouts (layout-overrides relevant toml matched)
+        layouts (layout-overrides io relevant toml matched)
         _ (doseq [[id {:keys [layout] ::keys [reason]}] layouts]
             (swap! report conj [:layout (str id ": " reason " " (name layout))]))
         overrides (merge-with merge overrides-1 includes (update-vals layouts #(dissoc % ::reason)))
@@ -206,7 +227,7 @@
                   [path session] (or (first (filter #(= (:session-file r) (key %)) candidates)) (first candidates))]]
       (if (nil? session)
         (swap! report conj [:new (str (:session-file r) " is new, for " (:id r))])
-        (let [missing (when (git/layout-on-disk (:dir r))
+        (let [missing (when (git/layout-on-disk io (:dir r))
                         (remove #(fs/exists? (expand-home %)) (referenced-dirs session)))
               differences (key-differences (get-in plan [:sessions (:session-file r)]) session)
               kept (into (array-map) (remove #(mentions? (val %) missing)) differences)]
