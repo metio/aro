@@ -10,20 +10,29 @@
 
 (use-fixtures :each s/with-root)
 
-(defn- record [path]
+(defn- record
+  "The inventory record of the metio repository at `path`."
+  [path]
   {:host "github.com" :path path :name (fs/file-name path) :namespace "metio" :default-branch "main" :topics []})
 
-(defn- config []
+(defn- config
+  "A config listing the metio organization into this test's directories."
+  []
   {:git-root (path "git") :layout :plain :airmux-dir (path "airmux") :ttt-dir (path "ttt")
    :sources [{:id "metio" :github {:org "metio"}}]
    :repositories {} :groups [{:id "all" :match [{:namespace "metio"}]}] :sessions {}})
 
-(defn- run [config toml]
+(defn- run
+  "The comparison of `config` with four metio records, one archived, and
+  the `toml` repositories."
+  [config toml]
   (compare/compare-all (s/io) config {"metio" [(record "metio/ilo") (record "metio/aro") (record "metio/new")
                                         (assoc (record "metio/old") :archived true)]}
                        toml))
 
-(defn- write! [file text]
+(defn- write!
+  "Writes `text` to `file` below the airmux directory."
+  [file text]
   (fs/create-dirs (fs/parent (path "airmux" file)))
   (spit (path "airmux" file) text))
 

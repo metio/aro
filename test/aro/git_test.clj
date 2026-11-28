@@ -12,13 +12,19 @@
 
 (use-fixtures :each s/with-root)
 
-(defn- repository [upstream layout]
+(defn- repository
+  "The repository record of a clone of `upstream` at clones/app in `layout`."
+  [upstream layout]
   {:id "example.org:team/app" :url (:url upstream) :dir (path "clones" "app") :layout layout :branch "main"})
 
-(defn- statuses [result]
+(defn- statuses
+  "The checkout directory names and statuses of an update `result`."
+  [result]
   (mapv (juxt #(str (fs/file-name (:checkout %))) :status) (:checkouts result)))
 
-(defn- head-message [dir]
+(defn- head-message
+  "The subject of the commit HEAD names in `dir`."
+  [dir]
   (s/git dir "log" "-1" "--format=%s"))
 
 (deftest a-plain-clone-is-an-ordinary-clone
@@ -51,20 +57,28 @@
     (is (thrown? Exception (s/git dir "config" "--get-all" "remote.origin.pushurl")))
     (is (= (:url upstream) (s/git dir "remote" "get-url" "--push" "origin")))))
 
-(defn- bare! [name]
+(defn- bare!
+  "A new empty bare repository at `name`, returned as its path."
+  [name]
   (let [dir (path name)]
     (s/git s/*root* "init" "--quiet" "--bare" dir)
     dir))
 
-(defn- head-of [bare ref]
+(defn- head-of
+  "The commit `ref` names in the repository `bare`."
+  [bare ref]
   (s/git bare "rev-parse" ref))
 
-(defn- mirrored [upstream layout & mirrors]
+(defn- mirrored
+  "The repository record of `upstream` in `layout` with `mirrors`, cloned."
+  [upstream layout & mirrors]
   (let [r (assoc (repository upstream layout) :mirrors (vec mirrors))]
     (git/clone! (s/io) r)
     r))
 
-(defn- mirror-statuses [result]
+(defn- mirror-statuses
+  "The statuses of the mirrors of a sync `result`."
+  [result]
   (mapv :status (:mirrors result)))
 
 (deftest a-mirror-without-the-branch-gets-it
@@ -97,7 +111,10 @@
     (git/sync-mirrors! (s/io) r)
     (is (= {:status :done :mirrors []} (git/sync-mirrors! (s/io) r)))))
 
-(defn- commit-on-mirror! [mirror base message]
+(defn- commit-on-mirror!
+  "Commits `message` on `mirror`'s main, on top of `base` when given, and
+  force-pushes it there."
+  [mirror base message]
   (let [work (path (str "mirror-work-" message))]
     (s/git s/*root* "clone" "--quiet" mirror work)
     (when base (s/git work "reset" "--quiet" "--hard" base))
@@ -468,7 +485,9 @@
           (is (= "" (s/git (:dir r) "for-each-ref" "refs/prefetch"))))))
     (is (= :missing (:status (git/maintain! (s/io) (assoc (repository upstream :plain) :dir (path "nowhere")) "daily"))))))
 
-(defn- branches [dir]
+(defn- branches
+  "The short names of the local branches of the repository at `dir`."
+  [dir]
   (set (str/split-lines (s/git dir "for-each-ref" "--format=%(refname:short)" "refs/heads"))))
 
 (deftest pruning-deletes-branches-origin-holds
@@ -532,10 +551,14 @@
     (is (= ["stale"] (:deleted (git/prune-branches! (s/io) r false))))
     (is (= #{"main" "development" "feature"} (branches gd)))))
 
-(defn- current-branch [dir]
+(defn- current-branch
+  "The branch checked out in `dir`."
+  [dir]
   (s/git dir "symbolic-ref" "--short" "HEAD"))
 
-(defn- switched [result]
+(defn- switched
+  "The status, branch and message of each switch of a prune `result`."
+  [result]
   (mapv #(select-keys % [:status :branch :message]) (:switches result)))
 
 (defn- prune-switching
