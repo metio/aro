@@ -8,19 +8,27 @@
   becomes a
   record of what the rest of aro needs: host, path, name, namespace, default
   branch, whether it is archived or a fork, its topics, and on GitHub the
-  values of its custom properties."
-  (:require [babashka.process :as process]
-            [briko.http :as http]
-            [briko.json :as json]
+  values of its custom properties.
+
+  Pages are requested by briko.http.json in this process, so the token
+  never reaches a command line or a child process. It follows a forge's
+  Link header to the next page, else counts pages until one is empty or
+  shorter than the first, repeats transient answers, and refuses every
+  other answer with briko.http.json's or briko.http's refusals."
+  (:require [briko.http.json :as hjson]
+            [briko.secret :as secret]
             [clojure.string :as str])
   (:import (java.net URI URLEncoder)
            (java.nio.charset StandardCharsets)))
 
-
-(defn- encode [s]
+(defn- encode
+  "`s` encoded for a URL path segment or query value."
+  [s]
   (URLEncoder/encode (str s) StandardCharsets/UTF_8))
 
-(defn host-of [url]
+(defn host-of
+  "The host of the URL `url`."
+  [url]
   (.getHost (URI. url)))
 
 (defn source-host
@@ -36,127 +44,13 @@
 
 (defn token
   "The token of `source`: the first line its :token-command prints, or nil
-  without one."
+  without one. briko.secret runs the command, a vector without a shell or
+  a string through `sh -c`, with a deadline of 60 seconds, its stderr going
+  to aro's, and refuses a command that fails or prints a blank first line;
+  its refusals never carry the command's output."
   [{:keys [token-command id]}]
   (when (seq token-command)
-    (let [{:keys [exit out err]} (apply process/shell {:out :string :err :string :continue true} token-command)
-          line (first (str/split-lines (or out "")))]
-      (when (or (not= 0 exit) (str/blank? line))
-        (throw (ex-info (str "the :token-command of " id " printed no token" (when-not (str/blank? err) (str ": " (str/trim err))))
-                        {:aro/problem :token :source id})))
-      (str/trim line))))
-
-(defn- pages
-  "Every item of a paginated JSON list, requesting page 1, 2, … of `url-of`
-  with `page-size` items until a page is empty or shorter than the first
-  one. The first page's length is the size the server pages by, because a
-  forge may cap the requested size without saying so. `get-json` returns
-  the parsed body of a URL."
-  [get-json page-size url-of]
-  (loop [page 1 size nil items []]
-    (let [batch (get-json (url-of page page-size))
-          size (or size (count batch))]
-      (if (or (empty? batch) (< (count batch) size))
-        (into items batch)
-        (recur (inc page) size (into items batch))))))
-
-(defn- github-record [host {:keys [name full_name default_branch archived fork topics custom_properties]}]
-  (let [properties (into (sorted-map) (remove (comp nil? val)) custom_properties)]
-    (cond-> {:host host
-             :path full_name
-             :name name
-             :namespace (first (str/split full_name #"/"))
-             :default-branch default_branch
-             :archived (boolean archived)
-             :fork (boolean fork)
-             :topics (vec (sort topics))}
-      (seq properties) (assoc :properties properties))))
-
-(defn- gitlab-record [host {:keys [path path_with_namespace namespace default_branch archived topics forked_from_project]}]
-  {:host host
-   :path path_with_namespace
-   :name path
-   :namespace (:full_path namespace)
-   :default-branch default_branch
-   :archived (boolean archived)
-   :fork (some? forked_from_project)
-   :topics (vec (sort topics))})
-
-(defn- base-url [url]
-  (str/replace url #"/+$" ""))
-
-(defn- owned-by
-  "The records of `records` in the namespace of `user`. The listing of the
-  token's own repositories names nobody, so a token of another account
-  yields none instead of that account's repositories."
-  [user records]
-  (filterv #(= (str/lower-case user) (str/lower-case (:namespace %))) records))
-
-(declare listed-repositories)
-
-(defn list-repositories
-  "The repository records of `source`, each path once, since a repository
-  created or deleted during the listing shifts the pages under it. `get-json` takes a URL and the request
-  headers and returns the parsed JSON body. A source's :host replaces the host
-  of its URL in the records, for a forge reached through another address.
-  A GitHub, Forgejo or GitLab user with a token lists the repositories the
-  token's account owns, private ones included; without one, only the public
-  ones.
-  Disabled repositories, and those without commits, cannot be cloned and
-  are left out; a later fetch lists them once they have some. GitLab only
-  reports an empty repository to a token."
-  [source get-json token]
-  (loop [[record & more :as records] (listed-repositories source get-json token) seen #{} kept []]
-    (cond
-      (empty? records) kept
-      (seen (:path record)) (recur more seen kept)
-      :else (recur more (conj seen (:path record)) (conj kept record)))))
-
-(defn- listed-repositories
-  [{:keys [github gitlab forgejo] :as source} get-json token]
-  (cond
-    github
-    (let [headers (cond-> {"Accept" "application/vnd.github+json"}
-                    token (assoc "Authorization" (str "Bearer " token)))
-          url (base-url (:url github "https://api.github.com"))
-          base (cond
-                 (:org github) (str url "/orgs/" (encode (:org github)) "/repos?type=all")
-                 token (str url "/user/repos?affiliation=owner")
-                 :else (str url "/users/" (encode (:user github)) "/repos?type=owner"))]
-      (cond->> (mapv #(github-record (source-host source) %)
-                     (remove :disabled (pages #(get-json % headers) 100 #(str base "&per_page=" %2 "&page=" %1))))
-        (and token (not (:org github))) (owned-by (:user github))))
-
-    forgejo
-    (let [headers (cond-> {} token (assoc "Authorization" (str "token " token)))
-          url (base-url (:url forgejo))
-          base (cond
-                 (:org forgejo) (str url "/api/v1/orgs/" (encode (:org forgejo)) "/repos?")
-                 token (str url "/api/v1/user/repos?")
-                 :else (str url "/api/v1/users/" (encode (:user forgejo)) "/repos?"))]
-      (cond->> (mapv #(github-record (source-host source) %)
-                     (remove :empty (pages #(get-json % headers) 50 #(str base "limit=" %2 "&page=" %1))))
-        (and token (not (:org forgejo))) (owned-by (:user forgejo))))
-
-    gitlab
-    (let [headers (cond-> {} token (assoc "Authorization" (str "Bearer " token)))
-          url (base-url (:url gitlab))
-          base (cond
-                 (:group gitlab) (str url "/api/v4/groups/" (encode (:group gitlab)) "/projects?include_subgroups=true&with_shared=false&order_by=path&sort=asc")
-                 (:membership gitlab) (if token
-                                        (str url "/api/v4/projects?membership=true&order_by=path&sort=asc")
-                                        (throw (ex-info (str "the source " (:id source) " lists the projects of its token's account and needs a :token-command")
-                                                        {:aro/problem :invalid-source :source (:id source)})))
-                 token (str url "/api/v4/projects?owned=true&order_by=path&sort=asc")
-                 :else (str url "/api/v4/users/" (encode (:user gitlab)) "/projects?order_by=path&sort=asc"))]
-      (cond->> (mapv #(gitlab-record (source-host source) %)
-                     (remove #(or (:empty_repo %) (= "disabled" (:repository_access_level %)))
-                             (pages #(get-json % headers) 100 #(str base "&per_page=" %2 "&page=" %1))))
-        (and token (:user gitlab)) (owned-by (:user gitlab))))
-
-    :else
-    (throw (ex-info (str "the source " (:id source) " names none of :github, :gitlab or :forgejo")
-                    {:aro/problem :invalid-source :source (:id source)}))))
+    (secret/resolve1 (str "the token of " id) {:command token-command})))
 
 (def limits
   "The bounds of one forge request. A page of 100 repositories measured
@@ -170,46 +64,119 @@
    :timeout-ms 60000
    :max-redirects 5})
 
-(defn- printable
-  "The start of a forge's answer for an error message, on one line and
-  without control characters."
-  [text]
-  (let [text (str/trim (str/replace (str text) #"[\p{Cc}\p{Cf}\s]+" " "))]
-    (if (< 300 (count text)) (str (subs text 0 300) "…") text)))
+(defn- pages
+  "Every item of the paginated list at `url` with the `query` and
+  `headers`, asked for through briko.http.json with `opts` over `limits`."
+  [opts url query headers]
+  (hjson/get-pages url (merge limits opts {:headers headers :query query :page-param "page"})))
 
-(defn- failed! [url reason]
-  (throw (ex-info (str "GET " url " failed: " reason) {:aro/problem :http :url url})))
+(defn- github-record
+  "The record of a GitHub or Forgejo repository as the API lists it, on
+  `host`, with the custom properties that have a value."
+  [host {:keys [name full_name default_branch archived fork topics custom_properties]}]
+  (let [properties (into (sorted-map) (remove (comp nil? val)) custom_properties)]
+    (cond-> {:host host
+             :path full_name
+             :name name
+             :namespace (first (str/split full_name #"/"))
+             :default-branch default_branch
+             :archived (boolean archived)
+             :fork (boolean fork)
+             :topics (vec (sort topics))}
+      (seq properties) (assoc :properties properties))))
 
-(defn- parse-json
-  "The JSON page `text`, keys as keywords."
-  [url text]
-  (try
-    (json/parse-string text {:keys :keyword :max-bytes (:max-bytes limits)})
-    (catch clojure.lang.ExceptionInfo e
-      (if (json/refusal? e)
-        (failed! url (str "the answer is no JSON aro reads: " (ex-message e)))
-        (throw e)))))
+(defn- gitlab-record
+  "The record of a GitLab project as the API lists it, on `host`."
+  [host {:keys [path path_with_namespace namespace default_branch archived topics forked_from_project]}]
+  {:host host
+   :path path_with_namespace
+   :name path
+   :namespace (:full_path namespace)
+   :default-branch default_branch
+   :archived (boolean archived)
+   :fork (some? forked_from_project)
+   :topics (vec (sort topics))})
 
-(defn- http-get
-  "The JSON body of `url`, requested in this process with `options` over
-  `limits`, so the headers and the token in them never reach a command
-  line or a child process."
-  [options url headers]
-  (let [{:keys [status body]} (try
-                                (http/request :get url (merge limits options {:headers headers :as :text}))
-                                (catch clojure.lang.ExceptionInfo e
-                                  (if (http/refusal? e)
-                                    (failed! url (ex-message e))
-                                    (throw e))))]
-    (when-not (<= 200 status 299)
-      (failed! url (str "HTTP " status (when-not (str/blank? body) (str ": " (printable body))))))
-    (parse-json url body)))
+(defn- base-url
+  "`url` without trailing slashes."
+  [url]
+  (str/replace url #"/+$" ""))
 
-(defn json-getter
-  "A function GETting a URL with headers through briko.http and parsing
-  the JSON body; a failed request throws. `options` are briko.http
-  request options laid over `limits`: a tunnel passes {:connect-to {:host
-  :port}}, which sends the request to the forwarded port while TLS still
-  verifies the host the URL names, and a test may add an :ssl-context."
-  [options]
-  (partial http-get options))
+(defn- owned-by
+  "The records of `records` in the namespace of `user`. The listing of the
+  token's own repositories names nobody, so a token of another account
+  yields none instead of that account's repositories."
+  [user records]
+  (filterv #(= (str/lower-case user) (str/lower-case (:namespace %))) records))
+
+(declare listed-repositories)
+
+(defn list-repositories
+  "The repository records of `source`, each path once, since a repository
+  created or deleted during the listing shifts the pages under it. `opts`
+  are briko.http.json options laid over `limits`, such as :transport, the
+  :connect-to of a tunnel or the :clock retries wait on. A source's :host
+  replaces the host
+  of its URL in the records, for a forge reached through another address.
+  A GitHub, Forgejo or GitLab user with a token lists the repositories the
+  token's account owns, private ones included; without one, only the public
+  ones.
+  Disabled repositories, and those without commits, cannot be cloned and
+  are left out; a later fetch lists them once they have some. GitLab only
+  reports an empty repository to a token."
+  [source opts token]
+  (loop [[record & more :as records] (listed-repositories source opts token) seen #{} kept []]
+    (cond
+      (empty? records) kept
+      (seen (:path record)) (recur more seen kept)
+      :else (recur more (conj seen (:path record)) (conj kept record)))))
+
+(defn- listed-repositories
+  "The repository records `source` lists, duplicates included, requested
+  with the briko.http.json options `opts` and `token`."
+  [{:keys [github gitlab forgejo] :as source} opts token]
+  (cond
+    github
+    (let [headers (cond-> {"Accept" "application/vnd.github+json"}
+                    token (assoc "Authorization" (str "Bearer " token)))
+          url (base-url (:url github "https://api.github.com"))
+          [path query] (cond
+                         (:org github) [(str "/orgs/" (encode (:org github)) "/repos") {"type" "all"}]
+                         token ["/user/repos" {"affiliation" "owner"}]
+                         :else [(str "/users/" (encode (:user github)) "/repos") {"type" "owner"}])]
+      (cond->> (mapv #(github-record (source-host source) %)
+                     (remove :disabled (pages opts (str url path) (assoc query "per_page" 100) headers)))
+        (and token (not (:org github))) (owned-by (:user github))))
+
+    forgejo
+    (let [headers (cond-> {} token (assoc "Authorization" (str "token " token)))
+          url (base-url (:url forgejo))
+          path (cond
+                 (:org forgejo) (str "/api/v1/orgs/" (encode (:org forgejo)) "/repos")
+                 token "/api/v1/user/repos"
+                 :else (str "/api/v1/users/" (encode (:user forgejo)) "/repos"))]
+      (cond->> (mapv #(github-record (source-host source) %)
+                     (remove :empty (pages opts (str url path) {"limit" 50} headers)))
+        (and token (not (:org forgejo))) (owned-by (:user forgejo))))
+
+    gitlab
+    (let [headers (cond-> {} token (assoc "Authorization" (str "Bearer " token)))
+          url (base-url (:url gitlab))
+          sorted {"order_by" "path" "sort" "asc"}
+          [path query] (cond
+                         (:group gitlab) [(str "/api/v4/groups/" (encode (:group gitlab)) "/projects")
+                                          (merge {"include_subgroups" "true" "with_shared" "false"} sorted)]
+                         (:membership gitlab) (if token
+                                                ["/api/v4/projects" (merge {"membership" "true"} sorted)]
+                                                (throw (ex-info (str "the source " (:id source) " lists the projects of its token's account and needs a :token-command")
+                                                                {:aro/problem :invalid-source :source (:id source)})))
+                         token ["/api/v4/projects" (merge {"owned" "true"} sorted)]
+                         :else [(str "/api/v4/users/" (encode (:user gitlab)) "/projects") sorted])]
+      (cond->> (mapv #(gitlab-record (source-host source) %)
+                     (remove #(or (:empty_repo %) (= "disabled" (:repository_access_level %)))
+                             (pages opts (str url path) (assoc query "per_page" 100) headers)))
+        (and token (:user gitlab)) (owned-by (:user gitlab))))
+
+    :else
+    (throw (ex-info (str "the source " (:id source) " names none of :github, :gitlab or :forgejo")
+                    {:aro/problem :invalid-source :source (:id source)}))))

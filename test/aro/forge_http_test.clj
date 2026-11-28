@@ -2,21 +2,58 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns aro.forge-http-test
-  "Listings against loopback servers that page the way GitHub, Gitea or
+  "Listings against scripted forges that page the way GitHub, Gitea or
   Forgejo (Codeberg) and GitLab do: a page size the server caps, a page
-  number, Link headers and, past the end, an empty list."
+  number, Link headers and, past the end, an empty list. The forges answer
+  through a briko.http.fake transport, so briko.http checks, redirects and
+  bounds every request as it does for a real one."
   (:require [aro.forge :as forge]
-            [aro.http-server :as server]
-            [babashka.process]
-            [briko.http :as http]
-            [briko.process]
+            [briko.http.fake :as http-fake]
+            [briko.http.json :as hjson]
             [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]))
+            [clojure.test :refer [deftest is testing]])
+  (:import (java.net URI URLDecoder)
+           (java.nio.charset StandardCharsets)))
 
 (def ^:private token
   "A token assembled at run time, so no credential-shaped literal sits in
   the source."
   (apply str "tok" (repeat 3 "-x9")))
+
+(def ^:private origin
+  "The origin of the scripted forges, a name nothing resolves."
+  "https://forge.aro.test")
+
+(defn- path-of
+  "The path of the URL `url`."
+  [url]
+  (.getRawPath (URI. url)))
+
+(defn- query
+  "The query parameters of the URL `url` as {name value}."
+  [url]
+  (into {} (for [pair (some-> (.getRawQuery (URI. url)) (str/split #"&"))
+                 :let [[k v] (str/split pair #"=" 2)]]
+             [(URLDecoder/decode ^String k StandardCharsets/UTF_8) (URLDecoder/decode (str v) StandardCharsets/UTF_8)])))
+
+(defn- target
+  "The path and query of the URL `url`, as a server sees them."
+  [url]
+  (let [uri (URI. url)]
+    (str (.getRawPath uri) (some->> (.getRawQuery uri) (str "?")))))
+
+(defn- serve
+  "The forge options of a fake transport answering every hop with
+  `handler`, a function of the hop {:method :url :headers}, plus `more`."
+  ([handler] (serve handler {}))
+  ([handler more]
+   (merge {:transport (http-fake/transport [[(constantly true) handler]])} more)))
+
+(defn- hops
+  "The hops `opts`'s transport was handed, with lower-cased header names."
+  [opts]
+  (mapv (fn [hop] (update hop :headers #(update-keys % str/lower-case)))
+        (http-fake/calls (:transport opts))))
 
 (defn- page-of
   "The items of 1-based `page` of `items` in pages of `size`."
@@ -25,15 +62,19 @@
 
 (defn- link-header
   "A Link header in the shape the three forges send, next and last."
-  [port path params page last-page]
+  [path params page last-page]
   (str/join ", " (cond-> []
-                   (< page last-page) (conj (str "<http://127.0.0.1:" port path "?" params "&page=" (inc page) ">; rel=\"next\""))
-                   true (conj (str "<http://127.0.0.1:" port path "?" params "&page=" last-page ">; rel=\"last\"")))))
+                   (< page last-page) (conj (str "<" origin path "?" params "&page=" (inc page) ">; rel=\"next\""))
+                   true (conj (str "<" origin path "?" params "&page=" last-page ">; rel=\"last\"")))))
 
-(defn- json-array [items]
+(defn- json-array
+  "A JSON array of the JSON texts `items`."
+  [items]
   (str "[" (str/join "," items) "]"))
 
-(defn- github-repo [i]
+(defn- github-repo
+  "The JSON of GitHub's repository `i`."
+  [i]
   (str "{\"id\":" i ",\"name\":\"r" i "\",\"full_name\":\"metio/r" i "\",\"default_branch\":\"main\","
        "\"archived\":" (= 0 (mod i 7)) ",\"fork\":false,\"disabled\":" (= 3 i) ",\"topics\":[\"b\",\"a\"],"
        "\"custom_properties\":{\"release\":\"maven-central\",\"unset\":null},"
@@ -44,39 +85,44 @@
   empty list after the last page."
   [total]
   (let [items (mapv github-repo (range total))]
-    (fn [{:keys [target port]}]
-      (let [q (server/query target)
+    (fn [{:keys [url]}]
+      (let [q (query url)
             size (min 100 (parse-long (get q "per_page" "30")))
             page (parse-long (get q "page" "1"))
             last-page (max 1 (long (Math/ceil (/ total (double size)))))]
-        (if (= "/orgs/metio/repos" (server/path-of target))
+        (if (= "/orgs/metio/repos" (path-of url))
           {:status 200
-           :headers {"Content-Type" "application/json; charset=utf-8"
-                     "Link" (link-header port "/orgs/metio/repos" (str "type=all&per_page=" size) page last-page)}
+           :headers {"content-type" "application/json; charset=utf-8"
+                     "link" (link-header "/orgs/metio/repos" (str "type=all&per_page=" size) page last-page)}
            :body (json-array (page-of items page size))}
           {:status 404 :body "{\"message\":\"Not Found\"}"})))))
 
-(defn- forgejo-repo [i]
+(defn- forgejo-repo
+  "The JSON of Forgejo's repository `i`."
+  [i]
   (str "{\"id\":" i ",\"name\":\"r" i "\",\"full_name\":\"o/r" i "\",\"default_branch\":\"main\","
        "\"archived\":false,\"fork\":" (= 1 i) ",\"empty\":" (= 2 i) ",\"topics\":[],\"owner\":{\"login\":\"o\"}}"))
 
 (defn- forgejo
   "Gitea and Forgejo: limit capped at the server's MAX_RESPONSE_ITEMS
-  without saying so (`cap`), page from 1, Link and X-Total-Count."
-  [total cap]
+  without saying so (`cap`), page from 1, Link and X-Total-Count; with
+  `link?` false, no Link header."
+  [total cap & {:keys [link?] :or {link? true}}]
   (let [items (mapv forgejo-repo (range total))]
-    (fn [{:keys [target port]}]
-      (let [q (server/query target)
+    (fn [{:keys [url]}]
+      (let [q (query url)
             size (min cap (parse-long (get q "limit" "30")))
             page (parse-long (get q "page" "1"))
             last-page (max 1 (long (Math/ceil (/ total (double size)))))]
         {:status 200
-         :headers {"Content-Type" "application/json;charset=utf-8"
-                   "X-Total-Count" (str total)
-                   "Link" (link-header port (server/path-of target) (str "limit=" size) page last-page)}
+         :headers (cond-> {"content-type" "application/json;charset=utf-8"
+                           "x-total-count" (str total)}
+                    link? (assoc "link" (link-header (path-of url) (str "limit=" size) page last-page)))
          :body (json-array (page-of items page size))}))))
 
-(defn- gitlab-project [i]
+(defn- gitlab-project
+  "The JSON of GitLab's project `i`."
+  [i]
   (str "{\"id\":" i ",\"path\":\"p" i "\",\"path_with_namespace\":\"g/sub/p" i "\","
        "\"namespace\":{\"id\":9,\"full_path\":\"g/sub\",\"kind\":\"group\"},\"default_branch\":\"main\","
        "\"archived\":false,\"topics\":[\"z\"],\"empty_repo\":" (= 5 i) ","
@@ -88,257 +134,219 @@
   X-Total-Pages."
   [total]
   (let [items (mapv gitlab-project (range total))]
-    (fn [{:keys [target port]}]
-      (let [q (server/query target)
+    (fn [{:keys [url]}]
+      (let [q (query url)
             size (min 100 (parse-long (get q "per_page" "20")))
             page (parse-long (get q "page" "1"))
             last-page (max 1 (long (Math/ceil (/ total (double size)))))]
         {:status 200
-         :headers {"Content-Type" "application/json"
-                   "X-Total" (str total)
-                   "X-Total-Pages" (str last-page)
-                   "X-Next-Page" (if (< page last-page) (str (inc page)) "")
-                   "Link" (link-header port (server/path-of target) (str "per_page=" size) page last-page)}
+         :headers {"content-type" "application/json"
+                   "x-total" (str total)
+                   "x-total-pages" (str last-page)
+                   "x-next-page" (if (< page last-page) (str (inc page)) "")
+                   "link" (link-header (path-of url) (str "per_page=" size) page last-page)}
          :body (json-array (page-of items page size))}))))
 
-(defn- list-through [source token]
-  (forge/list-repositories source (forge/json-getter {}) token))
+(defn- github-source
+  "A source listing the GitHub organization `org` at the scripted origin."
+  ([] (github-source "metio"))
+  ([org] {:id "m" :github {:url origin :org org}}))
 
-(deftest github-pages-to-the-end-over-http
-  (server/with-server (github 250)
-    (fn [{:keys [port requests]}]
-      (let [records (list-through {:id "m" :github {:url (str "http://127.0.0.1:" port) :org "metio"}} token)]
-        (is (= 249 (count records)) "every repository but the disabled one")
-        (is (= {:host "127.0.0.1" :path "metio/r0" :name "r0" :namespace "metio" :default-branch "main"
-                :archived true :fork false :topics ["a" "b"] :properties {:release "maven-central"}}
-               (first records)))
-        (is (= ["/orgs/metio/repos?type=all&per_page=100&page=1"
-                "/orgs/metio/repos?type=all&per_page=100&page=2"
-                "/orgs/metio/repos?type=all&per_page=100&page=3"]
-               (map :target @requests)))
-        (is (every? #(= (str "Bearer " token) (get-in % [:headers "authorization"])) @requests))
-        (is (every? #(= "application/vnd.github+json" (get-in % [:headers "accept"])) @requests))
-        (is (not-any? #(str/includes? (:target %) token) @requests))))))
+(defn- refusal-of
+  "The ex-info `f` throws, or nil."
+  [f]
+  (try (f) nil (catch clojure.lang.ExceptionInfo e e)))
 
-(deftest forgejo-pages-past-a-capped-limit-over-http
-  (server/with-server (forgejo 75 30)
-    (fn [{:keys [port requests]}]
-      (let [records (list-through {:id "cb" :forgejo {:url (str "http://127.0.0.1:" port "/") :org "o"}} token)]
-        (is (= 74 (count records)) "every repository but the empty one")
-        (is (true? (:fork (second records))))
-        (is (= ["/api/v1/orgs/o/repos?limit=50&page=1"
-                "/api/v1/orgs/o/repos?limit=50&page=2"
-                "/api/v1/orgs/o/repos?limit=50&page=3"]
-               (map :target @requests)))
-        (is (every? #(= (str "token " token) (get-in % [:headers "authorization"])) @requests))))))
+(defn- no-token?
+  "Whether the refusal `e` carries the token neither in its message nor in
+  its data."
+  [e]
+  (not (str/includes? (pr-str (ex-message e) (ex-data e)) token)))
 
-(deftest gitlab-pages-until-an-empty-page-over-http
-  (server/with-server (gitlab 200)
-    (fn [{:keys [port requests]}]
-      (let [records (list-through {:id "gl" :gitlab {:url (str "http://127.0.0.1:" port) :group "g"}} token)]
-        (is (= 198 (count records)) "every project but the empty and the disabled one")
-        (is (= {:host "127.0.0.1" :path "g/sub/p7" :name "p7" :namespace "g/sub" :default-branch "main"
-                :archived false :fork true :topics ["z"]}
-               (nth records 5)))
-        (is (= 3 (count @requests)) "two full pages, then the empty third")
-        (is (every? #(= (str "Bearer " token) (get-in % [:headers "authorization"])) @requests))))))
+(deftest github-pages-to-the-end
+  (let [opts (serve (github 250))
+        records (forge/list-repositories (github-source) opts token)]
+    (is (= 249 (count records)) "every repository but the disabled one")
+    (is (= {:host "forge.aro.test" :path "metio/r0" :name "r0" :namespace "metio" :default-branch "main"
+            :archived true :fork false :topics ["a" "b"] :properties {:release "maven-central"}}
+           (first records)))
+    (is (= ["/orgs/metio/repos?type=all&per_page=100&page=1"
+            "/orgs/metio/repos?type=all&per_page=100&page=2"
+            "/orgs/metio/repos?type=all&per_page=100&page=3"]
+           (map (comp target :url) (hops opts))))
+    (is (every? #(= (str "Bearer " token) (get-in % [:headers "authorization"])) (hops opts)))
+    (is (every? #(= "application/vnd.github+json" (get-in % [:headers "accept"])) (hops opts)))
+    (is (not-any? #(str/includes? (:url %) token) (hops opts)))))
+
+(deftest forgejo-pages-past-a-capped-limit
+  (testing "by its Link header"
+    (let [opts (serve (forgejo 75 30))
+          records (forge/list-repositories {:id "cb" :forgejo {:url (str origin "/") :org "o"}} opts token)]
+      (is (= 74 (count records)) "every repository but the empty one")
+      (is (true? (:fork (second records))))
+      (is (= ["/api/v1/orgs/o/repos?limit=50&page=1"
+              "/api/v1/orgs/o/repos?limit=30&page=2"
+              "/api/v1/orgs/o/repos?limit=30&page=3"]
+             (map (comp target :url) (hops opts))))
+      (is (every? #(= (str "token " token) (get-in % [:headers "authorization"])) (hops opts)))))
+  (testing "without one, by counting pages until one is shorter than the first"
+    (let [opts (serve (forgejo 75 30 :link? false))]
+      (is (= 74 (count (forge/list-repositories {:id "cb" :forgejo {:url origin :org "o"}} opts token))))
+      (is (= ["/api/v1/orgs/o/repos?limit=50&page=1"
+              "/api/v1/orgs/o/repos?limit=50&page=2"
+              "/api/v1/orgs/o/repos?limit=50&page=3"]
+             (map (comp target :url) (hops opts)))))))
+
+(deftest gitlab-pages-to-the-last-link
+  (let [opts (serve (gitlab 200))
+        records (forge/list-repositories {:id "gl" :gitlab {:url origin :group "g"}} opts token)]
+    (is (= 198 (count records)) "every project but the empty and the disabled one")
+    (is (= {:host "forge.aro.test" :path "g/sub/p7" :name "p7" :namespace "g/sub" :default-branch "main"
+            :archived false :fork true :topics ["z"]}
+           (nth records 5)))
+    (is (= ["/api/v4/groups/g/projects?include_subgroups=true&with_shared=false&order_by=path&sort=asc&per_page=100&page=1"
+            "/api/v4/groups/g/projects?per_page=100&page=2"]
+           (map (comp target :url) (hops opts)))
+        "the second page is the one the Link header names")
+    (is (every? #(= (str "Bearer " token) (get-in % [:headers "authorization"])) (hops opts)))))
 
 (deftest a-listing-without-token-sends-no-authorization
-  (server/with-server (github 3)
-    (fn [{:keys [port requests]}]
-      (list-through {:id "m" :github {:url (str "http://127.0.0.1:" port) :org "metio"}} nil)
-      (is (= 2 (count @requests)) "a first page shorter than asked sets the page size, so an empty second page ends it")
-      (is (not-any? #(contains? (:headers %) "authorization") @requests)))))
+  (let [opts (serve (github 3))]
+    (is (= 3 (count (forge/list-repositories (github-source) opts nil))))
+    (is (= 1 (count (hops opts))) "a Link header without a next page ends the listing")
+    (is (not-any? #(contains? (:headers %) "authorization") (hops opts)))))
 
 (deftest a-failed-request-names-the-status-and-the-forge-message-but-not-the-token
-  (server/with-server (constantly {:status 401 :headers {"Content-Type" "application/json"}
-                                   :body "{\"message\":\"Bad credentials\",\"documentation_url\":\"https://docs.github.com/rest\"}"})
-    (fn [{:keys [port]}]
-      (let [e (try (list-through {:id "m" :github {:url (str "http://127.0.0.1:" port) :org "metio"}} token)
-                   nil
-                   (catch clojure.lang.ExceptionInfo e e))]
-        (is (some? e))
-        (is (= :http (:aro/problem (ex-data e))))
-        (is (str/includes? (ex-message e) "401"))
-        (is (str/includes? (ex-message e) "Bad credentials"))
-        (is (not (str/includes? (pr-str (ex-message e) (ex-data e)) token)))))))
+  (let [e (refusal-of #(forge/list-repositories (github-source)
+                                                (serve (constantly {:status 401 :headers {"content-type" "application/json"}
+                                                                    :body "{\"message\":\"Bad credentials\",\"documentation_url\":\"https://docs.github.com/rest\"}"}))
+                                                token))]
+    (is (= ::hjson/auth (:type (ex-data e))))
+    (is (str/starts-with? (ex-message e) "GET https://forge.aro.test/orgs/metio/repos answered 401: "))
+    (is (str/includes? (ex-message e) "Bad credentials"))
+    (is (no-token? e))))
 
 (deftest a-body-that-is-no-json-fails-the-listing
-  (server/with-server (constantly {:status 200 :headers {"Content-Type" "text/html"} :body "<html>sign in</html>"})
-    (fn [{:keys [port]}]
-      (is (thrown? Exception (list-through {:id "m" :github {:url (str "http://127.0.0.1:" port) :org "metio"}} nil))))))
+  (let [e (refusal-of #(forge/list-repositories (github-source)
+                                                (serve (constantly {:status 200 :headers {"content-type" "text/html"} :body "<html>sign in</html>"}))
+                                                nil))]
+    (is (= ::hjson/decode (:type (ex-data e))))))
 
 (deftest a-tunnel-to-a-plain-http-forge-is-refused-before-connecting
   (testing "briko.http connects to a forwarded address for https only, so the forge's name is always verified"
-    (server/with-server (gitlab 2)
-      (fn [{:keys [port requests]}]
-        (let [e (try (forge/list-repositories {:id "gl" :gitlab {:url "http://forge.test" :group "g"}}
-                                              (forge/json-getter {:connect-to {:host "127.0.0.1" :port port}})
-                                              token)
-                     nil
-                     (catch clojure.lang.ExceptionInfo e e))]
-          (is (= :http (:aro/problem (ex-data e))))
-          (is (not (str/includes? (ex-message e) token)))
-          (is (empty? @requests)))))))
-
-(deftest a-request-without-tunnel-starts-no-process
-  (testing "the token travels in this process only, never on a command line or a child's stdin"
-    (server/with-server (github 3)
-      (fn [{:keys [port]}]
-        (with-redefs [babashka.process/process (fn [& _] (throw (ex-info "a process was started" {})))
-                      briko.process/run (fn [& _] (throw (ex-info "a process was started" {})))]
-          (is (= 3 (count (list-through {:id "m" :github {:url (str "http://127.0.0.1:" port) :org "metio"}} token)))))))))
+    (let [opts (serve (gitlab 2) {:connect-to {:host "127.0.0.1" :port 9}})
+          e (refusal-of #(forge/list-repositories {:id "gl" :gitlab {:url "http://forge.test" :group "g"}} opts token))]
+      (is (some? e))
+      (is (no-token? e))
+      (is (empty? (hops opts))))))
 
 (deftest plain-http-to-a-remote-forge-is-refused-before-connecting
-  (let [e (try (list-through {:id "m" :github {:url "http://forge.invalid" :org "metio"}} token)
-               nil
-               (catch clojure.lang.ExceptionInfo e e))]
-    (is (= :http (:aro/problem (ex-data e))))
+  (let [opts (serve (github 1))
+        e (refusal-of #(forge/list-repositories {:id "m" :github {:url "http://forge.invalid" :org "metio"}} opts token))]
     (is (re-find #"plain http is refused" (ex-message e)))
-    (is (not (str/includes? (ex-message e) token)))))
+    (is (no-token? e))
+    (is (empty? (hops opts)))))
 
 (deftest an-answer-over-the-limit-is-refused
-  (with-redefs [forge/limits (assoc forge/limits :max-bytes 1000)]
-    (testing "through briko.http, by its declared length"
-      (server/with-server (constantly {:status 200 :length 5000})
-        (fn [{:keys [port]}]
-          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"larger than 1000 bytes"
-                                (list-through {:id "m" :github {:url (str "http://127.0.0.1:" port) :org "metio"}} nil))))))
-    (testing "through a tunnel, by its declared length"
-      (server/with-server (constantly {:status 200 :body (json-array (map github-repo (range 20)))}) {:tls? true}
-        (fn [{:keys [port]}]
-          (is (thrown-with-msg? clojure.lang.ExceptionInfo #"larger than 1000 bytes"
-                                (forge/list-repositories {:id "m" :github {:url (str "https://" server/forge-host) :org "metio"}}
-                                                         (forge/json-getter {:connect-to {:host "127.0.0.1" :port port}
-                                                                             :ssl-context (http/trust-context (server/forge-certificate))})
-                                                         nil))))))
-    (testing "a negative control: the same page within the limit lists"
-      (server/with-server (github 1)
-        (fn [{:keys [port]}]
-          (is (= 1 (count (list-through {:id "m" :github {:url (str "http://127.0.0.1:" port) :org "metio"}} nil)))))))))
+  (let [limit (:max-bytes forge/limits)]
+    (testing "by its declared length, before the body is read"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo (re-pattern (str "larger than " limit " bytes"))
+                            (forge/list-repositories (github-source)
+                                                     (serve (constantly {:status 200 :headers {"content-length" (str (inc limit))}}))
+                                                     nil))))
+    (testing "while it is read"
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (forge/list-repositories (github-source)
+                                            (serve (constantly {:status 200 :body (http-fake/sized-body (inc limit))}))
+                                            nil))))
+    (testing "a negative control: a page within the limit lists"
+      (is (= 1 (count (forge/list-repositories (github-source) (serve (github 1)) nil)))))))
 
 (deftest a-renamed-organization-is-followed-with-its-token
-  (server/with-server (fn [{:keys [target] :as request}]
-                        (if (str/starts-with? target "/orgs/old/")
-                          {:status 301 :headers {"Location" (str/replace target "/orgs/old/" "/orgs/metio/")}}
-                          ((github 2) request)))
-    (fn [{:keys [port requests]}]
-      (is (= 2 (count (list-through {:id "m" :github {:url (str "http://127.0.0.1:" port) :org "old"}} token))))
-      (is (every? #(= (str "Bearer " token) (get-in % [:headers "authorization"])) @requests)))))
+  (let [opts (serve (fn [{:keys [url] :as hop}]
+                      (if (str/includes? url "/orgs/old/")
+                        {:status 301 :headers {"location" (str/replace url "/orgs/old/" "/orgs/metio/")}}
+                        ((github 2) hop))))]
+    (is (= 2 (count (forge/list-repositories (github-source "old") opts token))))
+    (is (= 2 (count (hops opts))))
+    (is (every? #(= (str "Bearer " token) (get-in % [:headers "authorization"])) (hops opts)))))
 
 (deftest a-redirect-to-another-origin-drops-the-token
-  (server/with-server (github 2)
-    (fn [other]
-      (server/with-server (fn [{:keys [target]}]
-                            {:status 302 :headers {"Location" (str "http://127.0.0.1:" (:port other) target)}})
-        (fn [{:keys [port]}]
-          (is (= 2 (count (list-through {:id "m" :github {:url (str "http://127.0.0.1:" port) :org "metio"}} token))))
-          (is (seq @(:requests other)))
-          (is (not-any? #(contains? (:headers %) "authorization") @(:requests other))))))))
+  (let [other "https://other.aro.test"
+        opts (serve (fn [{:keys [url] :as hop}]
+                      (if (str/starts-with? url origin)
+                        {:status 302 :headers {"location" (str/replace url origin other)}}
+                        ((github 2) (update hop :url str/replace other origin)))))]
+    (is (= 2 (count (forge/list-repositories (github-source) opts token))))
+    (is (= [origin other] (map #(subs (:url %) 0 (count origin)) (hops opts))))
+    (is (not (contains? (:headers (second (hops opts))) "authorization")))))
 
 (deftest endless-redirects-end
-  (server/with-server (fn [{:keys [target]}] {:status 302 :headers {"Location" target}})
-    (fn [{:keys [port requests]}]
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"more than 5 redirects"
-                            (list-through {:id "m" :github {:url (str "http://127.0.0.1:" port) :org "metio"}} nil)))
-      (is (= 6 (count @requests))))))
+  (let [opts (serve (fn [{:keys [url]}] {:status 302 :headers {"location" url}}))]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"more than 5 redirects"
+                          (forge/list-repositories (github-source) opts nil)))
+    (is (= 6 (count (hops opts))))))
 
 (deftest a-page-naming-a-key-twice-is-refused
-  (server/with-server (constantly {:status 200 :body "[{\"name\":\"a\",\"name\":\"b\",\"full_name\":\"m/a\"}]"})
-    (fn [{:keys [port]}]
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no JSON aro reads"
-                            (list-through {:id "m" :github {:url (str "http://127.0.0.1:" port) :org "metio"}} nil))))))
+  (let [e (refusal-of #(forge/list-repositories (github-source)
+                                                (serve (constantly {:status 200 :body "[{\"name\":\"a\",\"name\":\"b\",\"full_name\":\"m/a\"}]"}))
+                                                nil))]
+    (is (= ::hjson/decode (:type (ex-data e))))))
 
 (deftest a-forge-message-reaches-the-error-on-one-line
-  (server/with-server (constantly {:status 500 :body (str "line one\n\u001b[31mred\u001b[0m " (apply str (repeat 400 "x")))})
-    (fn [{:keys [port]}]
-      (let [message (try (list-through {:id "m" :github {:url (str "http://127.0.0.1:" port) :org "metio"}} nil)
-                         (catch clojure.lang.ExceptionInfo e (ex-message e)))]
-        (is (str/includes? message "HTTP 500: line one"))
-        (is (not (re-find #"[\p{Cc}]" message)))
-        (is (< (count message) 450))))))
+  (let [message (ex-message (refusal-of #(forge/list-repositories
+                                          (github-source)
+                                          (serve (constantly {:status 500 :body (str "line one\n\u001b[31mred\u001b[0m " (apply str (repeat 400 "x")))})
+                                                 {:clock (http-fake/clock)})
+                                          nil)))]
+    (is (str/includes? message "answered 500: line one red"))
+    (is (not (re-find #"[\p{Cc}]" message)))
+    (is (< (count message) 300))))
 
-(def ^:private forge-url (str "https://" server/forge-host))
-
-(defn- tunnel-getter
-  "The JSON getter of a tunnel whose forwarded port is `port`, trusting
-  the test certificate unless `trust?` is false."
-  [port & {:keys [trust?] :or {trust? true}}]
-  (forge/json-getter (cond-> {:connect-to {:host "127.0.0.1" :port port}}
-                       trust? (assoc :ssl-context (http/trust-context (server/forge-certificate))))))
-
-(defn- refusal-of [f]
-  (try (f) nil (catch clojure.lang.ExceptionInfo e e)))
+(deftest a-transient-answer-is-repeated-after-a-pause
+  (let [clock (http-fake/clock)
+        answers (atom [{:status 503 :body "busy"} {:status 502 :body "busy"}])
+        opts (serve (fn [hop]
+                      (if-let [answer (first @answers)]
+                        (do (swap! answers rest) answer)
+                        ((github 2) hop)))
+                    {:clock clock})]
+    (is (= 2 (count (forge/list-repositories (github-source) opts token))))
+    (is (= [2000 10000] (http-fake/sleeps clock)))
+    (testing "a third failure in a row fails the listing"
+      (let [e (refusal-of #(forge/list-repositories (github-source) (serve (constantly {:status 503}) {:clock (http-fake/clock)}) token))]
+        (is (= ::hjson/server (:type (ex-data e))))))))
 
 (deftest a-tunnel-reaches-an-https-forge-by-its-own-name
   (testing "the request goes to the forwarded port, while TLS, SNI and Host use the forge's name"
-    (server/with-server (gitlab 150) {:tls? true}
-      (fn [{:keys [port requests]}]
-        (let [records (forge/list-repositories {:id "gl" :gitlab {:url forge-url :group "g"}} (tunnel-getter port) token)]
-          (is (= 148 (count records)))
-          (is (= server/forge-host (:host (first records))))
-          (is (= ["/api/v4/groups/g/projects?include_subgroups=true&with_shared=false&order_by=path&sort=asc&per_page=100&page=1"
-                  "/api/v4/groups/g/projects?include_subgroups=true&with_shared=false&order_by=path&sort=asc&per_page=100&page=2"]
-                 (map :target @requests)))
-          (is (every? #(= server/forge-host (get-in % [:headers "host"])) @requests))
-          (is (every? #(= (str "Bearer " token) (get-in % [:headers "authorization"])) @requests)))))))
-
-(deftest a-tunnel-refuses-a-certificate-for-another-host
-  (server/with-server (github 2) {:tls? true}
-    (fn [{:keys [port requests]}]
-      (testing "the forge's URL names a host the certificate does not"
-        (let [e (refusal-of #(forge/list-repositories {:id "m" :github {:url "https://git.aro.test" :org "metio"}}
-                                                      (tunnel-getter port) token))]
-          (is (= :http (:aro/problem (ex-data e))))
-          (is (not (str/includes? (pr-str (ex-message e) (ex-data e)) token)))))
-      (testing "the system's trust store does not know the test certificate"
-        (is (= :http (:aro/problem (ex-data (refusal-of #(forge/list-repositories {:id "m" :github {:url forge-url :org "metio"}}
-                                                                                  (tunnel-getter port :trust? false) token)))))))
-      (is (empty? @requests) "no refused handshake reached the forge")
-      (testing "a negative control: the forge's own name lists through the same server"
-        (is (= 2 (count (forge/list-repositories {:id "m" :github {:url forge-url :org "metio"}} (tunnel-getter port) token))))))))
+    (let [opts (serve (gitlab 150) {:connect-to {:host "127.0.0.1" :port 4711}})
+          records (forge/list-repositories {:id "gl" :gitlab {:url origin :group "g"}} opts token)]
+      (is (= 148 (count records)))
+      (is (= "forge.aro.test" (:host (first records))))
+      (is (= 2 (count (hops opts))))
+      (is (every? #(= {:host "127.0.0.1" :port 4711} (:connect-to %)) (hops opts)))
+      (is (every? #(str/starts-with? (:url %) origin) (hops opts)))
+      (is (every? #(= (str "Bearer " token) (get-in % [:headers "authorization"])) (hops opts))))))
 
 (deftest a-tunnel-follows-a-same-origin-redirect-with-its-token
-  (server/with-server (fn [{:keys [target] :as request}]
-                        (if (str/starts-with? target "/orgs/old/")
-                          {:status 301 :headers {"Location" (str forge-url (str/replace target "/orgs/old/" "/orgs/metio/"))}}
-                          ((github 2) request)))
-    {:tls? true}
-    (fn [{:keys [port requests]}]
-      (is (= 2 (count (forge/list-repositories {:id "m" :github {:url forge-url :org "old"}} (tunnel-getter port) token))))
-      (is (every? #(= (str "Bearer " token) (get-in % [:headers "authorization"])) @requests)))))
-
-(deftest a-tunnel-failure-names-the-status-and-the-forge-message
-  (server/with-server (constantly {:status 401 :body "{\"message\":\"Bad credentials\"}"}) {:tls? true}
-    (fn [{:keys [port]}]
-      (let [e (refusal-of #(forge/list-repositories {:id "m" :github {:url forge-url :org "metio"}} (tunnel-getter port) token))]
-        (is (= :http (:aro/problem (ex-data e))))
-        (is (str/includes? (ex-message e) "Bad credentials"))
-        (is (not (str/includes? (pr-str (ex-message e) (ex-data e)) token)))))))
-
-(deftest a-tunnelled-request-starts-no-process
-  (testing "the token travels in this process only, never on a command line or a child's stdin"
-    (server/with-server (github 3) {:tls? true}
-      (fn [{:keys [port]}]
-        (with-redefs [babashka.process/process (fn [& _] (throw (ex-info "a process was started" {})))
-                      briko.process/run (fn [& _] (throw (ex-info "a process was started" {})))]
-          (is (= 3 (count (forge/list-repositories {:id "m" :github {:url forge-url :org "metio"}} (tunnel-getter port) token)))))))))
+  (let [opts (serve (fn [{:keys [url] :as hop}]
+                      (if (str/includes? url "/orgs/old/")
+                        {:status 301 :headers {"location" (str/replace url "/orgs/old/" "/orgs/metio/")}}
+                        ((github 2) hop)))
+                    {:connect-to {:host "127.0.0.1" :port 4711}})]
+    (is (= 2 (count (forge/list-repositories (github-source "old") opts token))))
+    (is (every? #(= (str "Bearer " token) (get-in % [:headers "authorization"])) (hops opts)))))
 
 (deftest a-tunnel-refuses-a-redirect-to-another-origin
   (testing "the forwarded address is for the forge's own origin only"
-    (server/with-server (github 2)
-      (fn [other]
-        (server/with-server (fn [{:keys [target]}]
-                              {:status 302 :headers {"Location" (str "http://127.0.0.1:" (:port other) target)}})
-          {:tls? true}
-          (fn [{:keys [port]}]
-            (let [e (refusal-of #(forge/list-repositories {:id "m" :github {:url forge-url :org "metio"}} (tunnel-getter port) token))]
-              (is (= :http (:aro/problem (ex-data e))))
-              (is (not (str/includes? (pr-str (ex-message e) (ex-data e)) token))))
-            (is (empty? @(:requests other)))))))))
+    (let [opts (serve (fn [{:keys [url]}] {:status 302 :headers {"location" (str/replace url origin "https://other.aro.test")}})
+                      {:connect-to {:host "127.0.0.1" :port 4711}})
+          e (refusal-of #(forge/list-repositories (github-source) opts token))]
+      (is (some? e))
+      (is (no-token? e))
+      (is (= 1 (count (hops opts))) "the other origin was never asked"))))
 
 (deftest a-tunnel-keeps-the-port-the-forge-url-names
-  (server/with-server (github 2) {:tls? true}
-    (fn [{:keys [port requests]}]
-      (is (= 2 (count (forge/list-repositories {:id "m" :github {:url (str forge-url ":8443") :org "metio"}} (tunnel-getter port) token))))
-      (is (every? #(= (str server/forge-host ":8443") (get-in % [:headers "host"])) @requests)))))
+  (let [opts (serve (github 2) {:connect-to {:host "127.0.0.1" :port 4711}})]
+    (is (= 2 (count (forge/list-repositories {:id "m" :github {:url (str origin ":8443") :org "metio"}} opts token))))
+    (is (every? #(str/starts-with? (:url %) (str origin ":8443/")) (hops opts)))))
