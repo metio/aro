@@ -10,7 +10,10 @@
 
 (use-fixtures :each s/with-root)
 
-(defn- clone! [upstream & segments]
+(defn- clone!
+  "Clones `upstream` to the directory `segments` name below git, returned
+  as its path."
+  [upstream & segments]
   (let [dir (apply path "git" segments)]
     (fs/create-dirs (fs/parent dir))
     (s/git s/*root* "clone" "--quiet" (:url upstream) dir)

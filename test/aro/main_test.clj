@@ -13,7 +13,11 @@
 
 (use-fixtures :each s/with-root)
 
-(defn- getter [pages]
+(defn- getter
+  "A get-json builder answering each URL of `pages`, {url body}, with its
+  body, throwing a body that is an exception, and an empty list for any
+  other URL."
+  [pages]
   (fn [_http-options]
     (fn [url _headers]
       (if-let [body (get pages url)]
@@ -66,7 +70,10 @@
   (is (= {:args ["maintain"] :opts {:schedule "daily" :jobs 4}} (main/parse ["maintain" "--schedule" "daily"])))
   (is (= {:args ["clone" "--odd"] :opts {:help true :jobs 4}} (main/parse ["clone" "-h" "--" "--odd"]))))
 
-(defn- with-mirror [name]
+(defn- with-mirror
+  "An upstream `name`, an empty bare mirror beside it and the repository
+  record of a clone of the upstream naming that mirror."
+  [name]
   (let [upstream (s/upstream! name {"README" "hello\n"})
         mirror (path (str name "-mirror.git"))]
     (s/git s/*root* "init" "--quiet" "--bare" mirror)
@@ -74,7 +81,9 @@
      :mirror mirror
      :repository {:id name :url (:url upstream) :dir (path "clones" name) :layout :plain :branch "main" :mirrors [mirror]}}))
 
-(defn- branches-of [bare]
+(defn- branches-of
+  "The full names of the branches of the repository `bare`, one per line."
+  [bare]
   (s/git bare "for-each-ref" "--format=%(refname)" "refs/heads"))
 
 (deftest updating-syncs-mirrors-only-with-push-mirrors
