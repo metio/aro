@@ -6,10 +6,12 @@
             [aro.main :as main]
             [aro.support :as s :refer [path]]
             [babashka.fs :as fs]
+            [briko.cli :as cli]
             [briko.http.fake :as http-fake]
             [briko.inventory :as inventory]
             [briko.json :as json]
             [briko.process.fake :as fake]
+            [briko.terminal.fake :as terminal-fake]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]))
 
@@ -66,13 +68,57 @@
   (is (thrown-with-msg? Exception #"unknown sources: c" (main/fetch! (s/io) {:sources [{:id "a"}]} ["c"]))))
 
 (deftest options-follow-the-command-and-its-arguments
-  (is (= {:args ["generate"] :opts {:config "c" :out "o" :jobs 4}} (main/parse ["--config" "c" "generate" "--out" "o"])))
-  (is (= {:args ["update" "a" "b"] :opts {:jobs 2}} (main/parse ["update" "a" "--jobs" "2" "b"])))
-  (is (= {:args ["compare"] :opts {:toml ["x" "y"] :jobs 4}} (main/parse ["compare" "--toml" "x" "--toml" "y"])))
-  (is (= {:args ["prune" "x"] :opts {:dry-run true :jobs 4}} (main/parse ["prune" "--dry-run" "x"])))
-  (is (= {:args ["prune" "x"] :opts {:switch-merged true :jobs 4}} (main/parse ["prune" "--switch-merged" "x"])))
-  (is (= {:args ["maintain"] :opts {:schedule "daily" :jobs 4}} (main/parse ["maintain" "--schedule" "daily"])))
-  (is (= {:args ["clone" "--odd"] :opts {:help true :jobs 4}} (main/parse ["clone" "-h" "--" "--odd"]))))
+  (is (= {:command "generate" :args [] :opts {:config "c" :out "o" :jobs 4}} (main/parse ["--config" "c" "generate" "--out" "o"])))
+  (is (= {:command "update" :args ["a" "b"] :opts {:jobs 2}} (main/parse ["update" "a" "--jobs" "2" "b"])))
+  (is (= {:command "compare" :args [] :opts {:toml ["x" "y"] :jobs 4}} (main/parse ["compare" "--toml" "x" "--toml" "y"])))
+  (is (= {:command "prune" :args ["x"] :opts {:dry-run true :jobs 4}} (main/parse ["prune" "--dry-run" "x"])))
+  (is (= {:command "prune" :args ["x"] :opts {:switch-merged true :jobs 4}} (main/parse ["prune" "--switch-merged" "x"])))
+  (is (= {:command "maintain" :args [] :opts {:schedule "daily" :jobs 4}} (main/parse ["maintain" "--schedule" "daily"])))
+  (is (= {:command "clone" :args ["--odd"] :opts {:help true :jobs 4}} (main/parse ["clone" "-h" "--" "--odd"]))))
+
+(deftest options-that-would-read-a-mistake-are-refused
+  (testing "a valued option never takes the next option as its value"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"--config needs a value" (main/parse ["--config" "--dry-run" "prune"]))))
+  (testing "a switch takes no value; --no-dry-run turns it off"
+    (is (thrown? clojure.lang.ExceptionInfo (main/parse ["prune" "--dry-run=false"])))
+    (is (false? (:dry-run (:opts (main/parse ["prune" "--no-dry-run"]))))))
+  (testing "an option given twice"
+    (is (thrown? clojure.lang.ExceptionInfo (main/parse ["update" "--jobs" "2" "--jobs" "3"]))))
+  (testing "a count below 1"
+    (doseq [jobs ["0" "-1" "+4" "x" "1234567"]]
+      (is (thrown? clojure.lang.ExceptionInfo (main/parse ["update" (str "--jobs=" jobs)])) jobs)))
+  (testing "a command aro does not have"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"fetchh" (main/parse ["fetchh"])))))
+
+(deftest the-help-fits-the-terminal-it-goes-to
+  (let [lines #(str/split-lines (main/usage {:terminal (terminal-fake/terminal %)}))
+        widest #(reduce max (map count %))]
+    (is (< (widest (lines {:tty {:stdout true} :size [40 60]}))
+           (widest (lines {:tty {:stdout true} :size [40 200]}))))
+    (is (= (str/split-lines (cli/help main/spec {:width 200})) (lines {:tty {:stdout true} :size [40 200]})))
+    (testing "captured output gets 80 columns, whatever the terminal says"
+      (is (= (str/split-lines (cli/help main/spec {:width 80})) (lines {:tty {:stdout false} :size [40 200]}))))))
+
+(deftest a-message-cannot-steer-the-terminal
+  (let [err (java.io.StringWriter.)]
+    (binding [*out* (java.io.StringWriter.) *err* err]
+      (is (= 1 (main/run ["--config" (path "\u001b]0;owned\u0007gone\u202e") "list"] (s/io)))))
+    (is (not (re-find #"\u001b|\u0007|\u202e" (str err))))
+    (is (str/includes? (str err) "gone\\u202E"))))
+
+(deftest repositories-run-at-most-jobs-at-a-time
+  (let [running (atom 0)
+        peak (atom 0)
+        reported (atom [])
+        work (fn [r]
+               (swap! peak max (swap! running inc))
+               (Thread/sleep 20)
+               (swap! running dec)
+               (if (= "b" r) (throw (ex-info "broken" {})) {:status :done}))]
+    (is (false? (main/run-all! ["a" "b" "c" "d" "e"] 2 work (fn [r result] (swap! reported conj [r (:status result)])))))
+    (is (<= @peak 2))
+    (is (= #{["a" :done] ["b" :failed] ["c" :done] ["d" :done] ["e" :done]} (set @reported))
+        "a repository that throws fails alone, and every other one runs")))
 
 (defn- with-mirror
   "An upstream `name`, an empty bare mirror beside it and the repository
