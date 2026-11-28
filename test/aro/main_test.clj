@@ -6,23 +6,26 @@
             [aro.main :as main]
             [aro.support :as s :refer [path]]
             [babashka.fs :as fs]
+            [briko.http.fake :as http-fake]
             [briko.inventory :as inventory]
+            [briko.json :as json]
             [briko.process.fake :as fake]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]))
 
 (use-fixtures :each s/with-root)
 
-(defn- getter
-  "A get-json builder answering each URL of `pages`, {url body}, with its
-  body, throwing a body that is an exception, and an empty list for any
-  other URL."
+(defn- forge
+  "A briko.http fake transport answering a GET of each URL of `pages`,
+  {url body}, with the JSON of its body, or with the body itself when it
+  is an answer map such as {:status 404}, and of any other URL with an
+  empty list."
   [pages]
-  (fn [_http-options]
-    (fn [url _headers]
-      (if-let [body (get pages url)]
-        (if (instance? Exception body) (throw body) body)
-        []))))
+  (http-fake/transport
+   [[(constantly true)
+     (fn [{:keys [url]}]
+       (let [body (get pages url [])]
+         (if (map? body) body {:status 200 :body (json/write-string body)})))]]))
 
 (deftest unknown-options-are-refused
   (is (thrown-with-msg? clojure.lang.ExceptionInfo #"--dryrun" (main/parse ["prune" "--dryrun" "github.com:metio/aro"])))
@@ -51,10 +54,11 @@
                 :sources [{:id "a" :github {:org "a"}} {:id "b" :github {:org "b"}}]}
         old {:host "github.com" :path "b/old" :name "old" :namespace "b" :default-branch "main" :archived false :fork false :topics []}]
     (inventory/write! (:inventory config) {:header "" :sources {"b" [old]}})
-    (is (false? (main/fetch! (s/io) config [] :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
-                                                                [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]
-                                                                "https://api.github.com/orgs/b/repos?type=all&per_page=100&page=1"
-                                                                (ex-info "down" {})}))))
+    (is (false? (main/fetch! (s/io {:transport (forge {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
+                                                       [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]
+                                                       "https://api.github.com/orgs/b/repos?type=all&per_page=100&page=1"
+                                                       {:status 404}})})
+                             config [])))
     (is (= {"a" ["a/x"] "b" ["b/old"]} (update-vals (:sources (inventory/read-file (:inventory config))) #(map :path %))))
     (is (= (str (path "inventory.edn") "\n") (slurp (path "hook"))))))
 
@@ -150,8 +154,9 @@
     (let [config {:inventory (path "inventory.edn") :hooks {:fetched hook}
                   :sources [{:id "a" :github {:org "a"}}]}]
       (binding [*out* (java.io.StringWriter.) *err* (java.io.StringWriter.)]
-        (is (false? (main/fetch! (s/io) config [] :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
-                                                                    [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]})))
+        (is (false? (main/fetch! (s/io {:transport (forge {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
+                                                           [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]})})
+                                 config []))
             (pr-str hook))))))
 
 (deftest the-fetched-hook-runs-through-the-runner-of-io
@@ -160,9 +165,10 @@
                 :sources [{:id "a" :github {:org "a"}}]}
         out (java.io.StringWriter.)]
     (binding [*out* out]
-      (is (true? (main/fetch! (s/io {:runner runner}) config []
-                              :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
-                                                 [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]})))))
+      (is (true? (main/fetch! (s/io {:runner runner
+                                     :transport (forge {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
+                                                        [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]})})
+                              config []))))
     (is (= [["commit-and-push" (path "inventory.edn") "{unknown}"]] (mapv :argv (fake/calls runner)))
         "known placeholders are replaced, unknown ones stay")
     (is (= {:timeout-ms :none :in nil :inherit-err? true}
@@ -175,9 +181,56 @@
                 :sources [{:id "a" :github {:org "a"}}]}
         err (java.io.StringWriter.)]
     (binding [*out* (java.io.StringWriter.) *err* err]
-      (is (false? (main/fetch! (s/io {:runner runner}) config []
-                               :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1" []})))))
+      (is (false? (main/fetch! (s/io {:runner runner :transport (forge {})}) config []))))
     (is (str/includes? (str err) "[ERROR] the fetched hook cannot run: no-such-hook cannot be started"))))
+
+(defn- forwarding-ssh
+  "A briko.process.fake runner whose ssh accepts on the local port its -L
+  argument names, as a forward does."
+  []
+  (fake/runner [[(fn [argv] (= "ssh" (first argv)))
+                 (fn [argv _]
+                   (let [forward (second (drop-while #(not= "-L" %) argv))]
+                     {:ports #{(parse-long (second (str/split forward #":")))}}))]]))
+
+(deftest a-tunnelled-source-is-listed-through-its-forward
+  (let [runner (forwarding-ssh)
+        transport (forge {"https://git.example.org/api/v4/groups/g/projects?include_subgroups=true&with_shared=false&order_by=path&sort=asc&per_page=100&page=1"
+                          [{:path "a" :path_with_namespace "g/a" :namespace {:full_path "g"} :topics []}]})
+        config {:inventory (path "inventory.edn")
+                :sources [{:id "gl" :gitlab {:url "https://git.example.org" :group "g"}
+                           :tunnel {:ssh "admin@git.example.org" :target "localhost:443"}}]}]
+    (binding [*out* (java.io.StringWriter.)]
+      (is (true? (main/fetch! (s/io {:runner runner :transport transport}) config []))))
+    (let [[ssh] (fake/calls runner)
+          port (parse-long (second (str/split (second (drop-while #(not= "-L" %) (:argv ssh))) #":")))]
+      (is (= :start (:op ssh)))
+      (is (= ["--" "admin@git.example.org"] (take-last 2 (:argv ssh))))
+      (is (some #{(str "127.0.0.1:" port ":localhost:443")} (:argv ssh)) "the forward binds loopback only")
+      (is (seq (http-fake/calls transport)))
+      (is (every? #(= {:host "127.0.0.1" :port port} (:connect-to %)) (http-fake/calls transport))))
+    (is (= ["g/a"] (map :path (get-in (inventory/read-file (path "inventory.edn")) [:sources "gl"]))))))
+
+(deftest a-tunnel-that-fails-fails-its-source
+  (let [runner (fake/runner [[(fn [argv] (= "ssh" (first argv))) {:exit 255 :err "Permission denied (publickey)."}]])
+        transport (forge {})
+        err (java.io.StringWriter.)
+        config {:inventory (path "inventory.edn")
+                :sources [{:id "gl" :gitlab {:url "https://git.example.org" :group "g"}
+                           :tunnel {:ssh "admin@git.example.org" :target "localhost:443"}}]}]
+    (binding [*out* (java.io.StringWriter.) *err* err]
+      (is (false? (main/fetch! (s/io {:runner runner :transport transport}) config []))))
+    (is (str/includes? (str err) "[ERROR] gl: "))
+    (is (str/includes? (str err) "Permission denied (publickey)."))
+    (is (empty? (http-fake/calls transport)) "no request left without the forward")))
+
+(deftest a-source-without-tunnel-starts-no-process
+  (testing "the token travels in this process only, never on a command line or a child's stdin"
+    (let [runner (fake/runner [])
+          config {:inventory (path "inventory.edn") :sources [{:id "a" :github {:org "a"}}]}]
+      (binding [*out* (java.io.StringWriter.)]
+        (is (true? (main/fetch! (s/io {:runner runner :transport (forge {})}) config []))))
+      (is (empty? (fake/calls runner))))))
 
 (deftest a-missing-command-fails
   (binding [*out* (java.io.StringWriter.) *err* (java.io.StringWriter.)]
@@ -225,8 +278,9 @@
   (let [config {:inventory (path "inventory.edn") :sources [{:id "a" :github {:org "a"}}]}]
     (binding [*out* (java.io.StringWriter.) *err* (java.io.StringWriter.)]
       (is (thrown-with-msg? clojure.lang.ExceptionInfo #":topics"
-                            (main/fetch! (s/io) config [] :get-json (getter {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
-                                                                     [{:name "x" :full_name "a/x" :default_branch "main" :topics [1]}]})))))
+                            (main/fetch! (s/io {:transport (forge {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
+                                                                   [{:name "x" :full_name "a/x" :default_branch "main" :topics [1]}]})})
+                                         config []))))
     (is (not (fs/exists? (path "inventory.edn"))))))
 
 (deftest a-source-id-must-be-a-non-blank-string

@@ -2,9 +2,14 @@
 ;; SPDX-License-Identifier: 0BSD
 
 (ns aro.main
-  "aro's command line. Every function that reaches git, a hook or the
-  process list takes `io` first, the map of implementations aro.git
-  describes; `run` defaults it to the real ones."
+  "aro's command line. Every function that reaches git, a forge, ssh, a
+  hook or the process list takes `io` first, a map of the implementations
+  it uses; `run` defaults it to the real ones:
+
+    - :runner, the briko.process runner of git, ssh and the hooks.
+    - :env, :extra-env and :processes, as aro.git describes.
+    - :transport and :clock, the briko.http transport of forge requests
+      and the briko.http.json clock their retries wait on."
   (:require [aro.compare :as compare]
             [aro.config :as config]
             [aro.forge :as forge]
@@ -13,11 +18,11 @@
             [aro.model :as model]
             [aro.orphans :as orphans]
             [aro.sessions :as sessions]
-            [aro.tunnel :as tunnel]
             [babashka.cli :as cli]
             [babashka.fs :as fs]
-            [briko.process :as process]
             [briko.inventory :as inventory]
+            [briko.process :as process]
+            [briko.ssh-tunnel :as ssh-tunnel]
             [clojure.pprint :as pprint]
             [clojure.string :as str])
   (:import (java.util.concurrent Semaphore)))
@@ -96,9 +101,11 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
 
 (defn fetch!
   "Fetches the sources named in `ids`, every source without, and writes the
-  inventory. A source that fails keeps its previous records. Returns whether
-  every source and the :fetched hook succeeded."
-  [io config ids & {:keys [get-json] :or {get-json forge/json-getter}}]
+  inventory. A source that fails keeps its previous records. A source's
+  :tunnel is opened by briko.ssh-tunnel with the :runner of `io` for the
+  time of its listing. Returns whether every source and the :fetched hook
+  succeeded."
+  [io config ids]
   (let [known (set (map :id (:sources config)))
         unknown (remove known ids)]
     (when (seq unknown)
@@ -108,9 +115,11 @@ REPO is an id like github.com:metio/aro or a directory inside a clone.")
           results (for [source (:sources config)
                         :when (or (empty? ids) (some #{(:id source)} ids))]
                     (try
-                      (let [records (tunnel/with-tunnel (:tunnel source)
-                                      (fn [http-options]
-                                        (forge/list-repositories source (get-json http-options) (forge/token source))))]
+                      (let [records (ssh-tunnel/with-tunnel (:tunnel source) {:runner (:runner io)}
+                                      (fn [port]
+                                        (forge/list-repositories source
+                                                                 (merge (select-keys io [:transport :clock]) (ssh-tunnel/connect-to port))
+                                                                 (forge/token source))))]
                         (ok (:id source) ": " (count records) " repositories")
                         [(:id source) records])
                       (catch Exception e
