@@ -4,6 +4,7 @@
 (ns aro.forge-test
   (:require [aro.forge :as forge]
             [briko.http.fake :as http-fake]
+            [briko.process.fake :as process-fake]
             [briko.json :as json]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
@@ -129,17 +130,33 @@
   (is (thrown-with-msg? Exception #"names none of" (forge/list-repositories {:id "x"} (fake (atom []) {}) nil))))
 
 (deftest a-token-command-prints-the-token
-  (is (= "abc" (forge/token {:id "x" :token-command ["printf" "  abc  \\nrest"]})))
-  (is (nil? (forge/token {:id "x"})))
-  (is (nil? (forge/token {:id "x" :token-command []})))
-  (testing "a command that fails names the source and the program, never its output"
-    (let [e (try (forge/token {:id "x" :token-command ["sh" "-c" "echo leaked; exit 3"]}) nil
-                 (catch clojure.lang.ExceptionInfo e e))]
-      (is (= :briko.secret/command-failed (:type (ex-data e))))
-      (is (= "the token of x command sh exited with 3" (ex-message e)))))
-  (testing "a blank first line is refused rather than skipped"
+  (let [runner (process-fake/runner [[["pass" "show" "forge"] {:out "  abc  \nrest"}]])]
+    (is (= "abc" (forge/token {:id "x" :token-command ["pass" "show" "forge"]} runner)))
+    (is (= [["pass" "show" "forge"]] (mapv :argv (process-fake/calls runner)))))
+  (is (nil? (forge/token {:id "x"} (process-fake/runner []))))
+  (is (nil? (forge/token {:id "x" :token-command []} (process-fake/runner [])))))
+
+(deftest a-token-command-string-runs-through-sh
+  (let [runner (process-fake/runner [[["sh" "-c" "gh auth token"] {:out "abc\n"}]])]
+    (is (= "abc" (forge/token {:id "x" :token-command "gh auth token"} runner)))))
+
+(deftest a-failing-token-command-names-the-source-and-program-never-its-output
+  (let [runner (process-fake/runner [[["sh" "-c" "echo leaked; exit 3"] {:exit 3 :out "leaked\n"}]])
+        e (try (forge/token {:id "x" :token-command ["sh" "-c" "echo leaked; exit 3"]} runner) nil
+               (catch clojure.lang.ExceptionInfo e e))]
+    (is (= :briko.secret/command-failed (:type (ex-data e))))
+    (is (= "the token of x command sh exited with 3" (ex-message e)))
+    (is (not (str/includes? (pr-str (ex-data e)) "leaked")))))
+
+(deftest a-blank-first-token-line-is-refused-rather-than-skipped
+  (let [runner (process-fake/runner [[["t"] {:out "\nsecret"}]])]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"the token of x"
-                          (forge/token {:id "x" :token-command ["printf" "\\nsecret"]})))))
+                          (forge/token {:id "x" :token-command ["t"]} runner)))))
+
+(deftest a-token-command-gets-a-deadline-of-a-minute
+  (let [runner (process-fake/runner [[["t"] {:out "abc"}]])]
+    (forge/token {:id "x" :token-command ["t"]} runner)
+    (is (= 60000 (:timeout-ms (:opts (first (process-fake/calls runner))))))))
 
 (deftest projects-without-commits-are-left-out
   (let [gitlab {"https://gitlab.com/api/v4/projects?membership=true&order_by=path&sort=asc&per_page=100&page=1"

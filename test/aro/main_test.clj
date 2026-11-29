@@ -221,6 +221,17 @@
            (select-keys (:opts (first (fake/calls runner))) [:timeout-ms :in :inherit-err?])))
     (is (str/ends-with? (str out) "pushed\n") "the hook's stdout is printed")))
 
+(deftest the-token-command-runs-through-the-runner-of-io
+  (let [runner (fake/runner [[["pass" "show" "a"] {:out "tok\n"}]])
+        config {:inventory (path "inventory.edn")
+                :sources [{:id "a" :github {:org "a"} :token-command ["pass" "show" "a"]}]}]
+    (binding [*out* (java.io.StringWriter.)]
+      (is (true? (main/fetch! (s/io {:runner runner
+                                     :transport (forge {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
+                                                        [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]})})
+                              config []))))
+    (is (= [["pass" "show" "a"]] (mapv :argv (fake/calls runner))))))
+
 (deftest a-hook-that-cannot-start-fails-the-fetch
   (let [runner (fake/runner [[(fn [_] true) (fake/not-launched)]])
         config {:inventory (path "inventory.edn") :hooks {:fetched ["no-such-hook"]}
