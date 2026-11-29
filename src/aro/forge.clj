@@ -44,13 +44,15 @@
 
 (defn token
   "The token of `source`: the first line its :token-command prints, or nil
-  without one. briko.secret runs the command, a vector without a shell or
-  a string through `sh -c`, with a deadline of 60 seconds, its stderr going
+  without one. briko.secret runs the command through the briko.process
+  runner `runner` (nil for the local one), a vector without a shell or a
+  string through `sh -c`, with a deadline of 60 seconds, its stderr going
   to aro's, and refuses a command that fails or prints a blank first line;
   its refusals never carry the command's output."
-  [{:keys [token-command id]}]
-  (when (seq token-command)
-    (secret/resolve1 (str "the token of " id) {:command token-command})))
+  ([source] (token source nil))
+  ([{:keys [token-command id]} runner]
+   (when (seq token-command)
+     (secret/resolve1 (str "the token of " id) {:command token-command} {:runner runner}))))
 
 (def limits
   "The bounds of one forge request. A page of 100 repositories measured

@@ -6,7 +6,8 @@
   hook or the process list takes `io` first, a map of the implementations
   it uses; `run` defaults it to the real ones:
 
-    - :runner, the briko.process runner of git, ssh and the hooks.
+    - :runner, the briko.process runner of git, ssh, the hooks and the
+      token commands.
     - :env, :extra-env and :processes, as aro.git describes.
     - :transport and :clock, the briko.http transport of forge requests
       and the briko.http.json clock their retries wait on.
@@ -154,7 +155,7 @@
                                       (fn [port]
                                         (forge/list-repositories source
                                                                  (merge (select-keys io [:transport :clock]) (ssh-tunnel/connect-to port))
-                                                                 (forge/token source))))]
+                                                                 (forge/token source (:runner io)))))]
                         (ok (:id source) ": " (count records) " repositories")
                         [(:id source) records])
                       (catch Exception e

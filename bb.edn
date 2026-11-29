@@ -2,8 +2,8 @@
 ;; SPDX-License-Identifier: 0BSD
 
 {:paths ["src"]
- :deps {io.github.metio/briko {:git/tag "2026.11.28223330"
-                               :git/sha "6541c9ba31ab3b39cf304621e3fa485784c1b129"}}
+ :deps {io.github.metio/briko {:git/tag "2026.11.29003259"
+                               :git/sha "df85e2763f7b47f4a615879c7b39337d4f85b783"}}
  :tasks
  {test {:doc "Runs all unit tests"
         :extra-paths ["test"]
