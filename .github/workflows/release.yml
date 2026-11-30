@@ -24,10 +24,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: gate
-        uses: metio/ci/needs-release@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
+        uses: metio/ci/needs-release@ea51f93c544bfae83c8aaa180ea6c5ff2e8da2b3 # 2026.11.29225659
         with:
           paths: .github/workflows/release.yml src bb.edn aro .breto.edn README.md
-      - uses: metio/ci/breto@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
+      - uses: metio/ci/breto@ea51f93c544bfae83c8aaa180ea6c5ff2e8da2b3 # 2026.11.29225659
         if: steps.gate.outputs.needed == 'true'
         with:
           registries: github:metio/toolchains
@@ -36,11 +36,11 @@ jobs:
         run: bb test
       - id: version
         if: steps.gate.outputs.needed == 'true'
-        uses: metio/ci/calver@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
+        uses: metio/ci/calver@ea51f93c544bfae83c8aaa180ea6c5ff2e8da2b3 # 2026.11.29225659
       - id: notes
         name: Generate release notes
         if: steps.gate.outputs.needed == 'true'
-        uses: metio/ci/release-notes@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
+        uses: metio/ci/release-notes@ea51f93c544bfae83c8aaa180ea6c5ff2e8da2b3 # 2026.11.29225659
         with:
           version: ${{ steps.version.outputs.version }}
           previous: ${{ steps.gate.outputs.last }}
@@ -49,14 +49,14 @@ jobs:
         run: bb uberjar target/aro.jar -m aro.main
       - id: executable
         if: steps.gate.outputs.needed == 'true'
-        uses: metio/ci/babashka-executable@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
+        uses: metio/ci/babashka-executable@ea51f93c544bfae83c8aaa180ea6c5ff2e8da2b3 # 2026.11.29225659
         with:
           name: aro
           jar: target/aro.jar
           version: ${{ steps.version.outputs.version }}
       - name: Sign the checksums
         if: steps.gate.outputs.needed == 'true'
-        uses: metio/ci/cosign-sign-blob@4ffe6343c7dad75502de503165b853f1959afc8c # 2026.11.21090200
+        uses: metio/ci/cosign-sign-blob@ea51f93c544bfae83c8aaa180ea6c5ff2e8da2b3 # 2026.11.29225659
         with:
           file: ${{ steps.executable.outputs.checksums }}
       - name: Tag and publish the GitHub release
