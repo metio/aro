@@ -61,6 +61,13 @@
         (spit (path "git" "a" "untracked" "notes") "mine\n")
         (is (= :kept (:status (orphans/remove! (s/io) dir root))))
         (is (fs/exists? dir))))
+    (testing "untracked files the clone's config hides from git status"
+      (let [dir (clone! upstream "a" "hidden")]
+        (s/git dir "config" "status.showUntrackedFiles" "no")
+        (spit (path "git" "a" "hidden" "notes") "mine\n")
+        (is (= [(str dir " has uncommitted changes or untracked files")]
+               (:reasons (orphans/remove! (s/io) dir root))))
+        (is (fs/exists? (path "git" "a" "hidden" "notes")))))
     (testing "commits on no remote"
       (let [dir (clone! upstream "a" "ahead")]
         (spit (path "git" "a" "ahead" "README") "changed\n")
