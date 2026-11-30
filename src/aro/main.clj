@@ -115,14 +115,16 @@
   "Runs the hook of `event`, if any, through briko.process with the :runner
   of `io`, and returns whether it succeeded. The hook is an argv whose
   `{key}` placeholders take the values of `replacements`; it runs without a
-  deadline and with stdin closed, its stderr goes to aro's stderr and its
-  stdout is printed once it ends. A program that cannot be started fails
-  like one that exits non-zero."
+  deadline and with stdin closed, its stderr goes to aro's stderr and each
+  line of its stdout is printed as the hook writes it. A program that
+  cannot be started fails like one that exits non-zero."
   [io config event replacements]
   (if-let [command (get-in config [:hooks event])]
     (let [argv (mapv #(reduce-kv (fn [s k v] (str/replace s (str "{" (name k) "}") (str v))) % replacements) command)
-          {:keys [exit out launched?]} (process/run argv {:runner (:runner io) :timeout-ms :none :inherit-err? true})]
-      (when (seq out) (print out) (flush))
+          ;; Only the lines are wanted, so nothing is captured.
+          {:keys [exit launched?]} (process/run argv {:runner (:runner io) :timeout-ms :none :err :inherit
+                                                      :max-out-bytes 0
+                                                      :on-out-line (bound-fn [line] (println line) (flush))})]
       (cond
         (not launched?) (do (error "the " (name event) " hook cannot run: " (first argv) " cannot be started") false)
         (zero? exit) true
