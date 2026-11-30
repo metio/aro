@@ -799,7 +799,7 @@
     (fs/create-dirs (path "plain" ".git"))
     (is (= [] (git/local-work {:runner runner :env no-lookup} dir)))
     (is (= #{["git" "--git-dir" (str (fs/path dir ".git")) "config" "--bool" "core.bare"]
-             ["git" "-C" dir "status" "--porcelain"]
+             ["git" "-C" dir "status" "--porcelain=v1" "-z" "--renames" "--untracked-files=normal"]
              ["git" "-C" dir "for-each-ref" "refs/stash"]
              ["git" "-C" dir "rev-list" "--exclude=refs/prefetch/*" "--exclude=refs/stash" "--all" "--not" "--remotes"]}
            (set (map :argv (fake/calls runner)))))
@@ -807,13 +807,17 @@
       (let [opts (:opts (first (fake/calls runner)))]
         (is (= :none (:timeout-ms opts)))
         (is (nil? (:in opts)))
-        (is (= "0" (get-in opts [:extra-env "GIT_TERMINAL_PROMPT"])))))))
+        (is (= "0" (get-in opts [:extra-env "GIT_TERMINAL_PROMPT"])))))
+    (testing "a query with briko.git's query deadline, without optional locks"
+      (let [opts (:opts (first (filter #(= "status" (nth (:argv %) 3 nil)) (fake/calls runner))))]
+        (is (= 60000 (:timeout-ms opts)))
+        (is (= "0" (get-in opts [:extra-env "GIT_OPTIONAL_LOCKS"])))))))
 
 (deftest a-git-answer-cut-at-its-limit-counts-as-failed
   (let [runner (fake/runner [[(fn [_] true) {:exit 0 :out "M README\n" :out-truncated? true}]])
         dir (path "plain")]
     (fs/create-dirs (path "plain" ".git"))
-    (is (= [(str "git status fails in " dir ": the output of git exceeds its limit")
+    (is (= [(str "git status fails in " dir ": the output of git status exceeds its limit")
             "git for-each-ref fails: the output of git exceeds its limit"
             "git rev-list fails: the output of git exceeds its limit"]
            (git/local-work {:runner runner :env no-lookup} dir)))))
@@ -833,3 +837,12 @@
              :message (str mirror " cannot be reached: it starts with -, which git reads as an option")}]
            (:mirrors (git/sync-mirrors! (s/io) r))))
     (is (not (fs/exists? (path "pwned"))) "git ls-remote would run the --upload-pack command")))
+
+(deftest a-failing-ancestry-check-is-no-diverged-mirror
+  (let [runner (fake/runner [[(fn [argv] (some #{"merge-base"} argv)) {:exit 128 :err "fatal: bad object\n"}]])
+        gd (path "plain" ".git")]
+    (is (= :briko.git/failed
+           (:type (ex-data (try (git/branch-state {:runner runner :env no-lookup} gd "a1" "b2") nil
+                                (catch clojure.lang.ExceptionInfo e e))))))
+    (is (= [["git" "-C" gd "merge-base" "--is-ancestor" "--end-of-options" "b2" "a1"]]
+           (mapv :argv (fake/calls runner))))))

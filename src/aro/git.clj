@@ -60,6 +60,33 @@
   [io & args]
   (str/trim (apply git-out! io args)))
 
+(defn- rev
+  "The object id `spec` names in the repository at `dir`, or nil when it
+  names none. A git that fails, rather than finding no such object, throws
+  briko.git's ::failed, so a broken clone is never read as a missing ref."
+  [io dir spec]
+  (bgit/rev (str dir) spec (git-options io)))
+
+(defn- rev!
+  "The object id `spec` names in the repository at `dir`. Throws when it
+  names none, as for a HEAD without commits."
+  [io dir spec]
+  (or (rev io dir spec)
+      (throw (ex-info (str dir " has no " spec) {:aro/problem :git}))))
+
+(defn- ancestor?
+  "Whether commit `a` is an ancestor of commit `b` in the repository at
+  `dir`. A revision that names no commit, or a git that fails, throws
+  briko.git's ::failed instead of answering false."
+  [io dir a b]
+  (bgit/ancestor? (str dir) a b (git-options io)))
+
+(defn- changes
+  "The changes git reports for the work tree at `dir`, see
+  briko.git/changes; `untracked` is how untracked files are listed."
+  [io dir untracked]
+  (bgit/changes (str dir) (assoc (git-options io) :untracked untracked)))
+
 (defn- changed-paths
   "The paths the diff `range` touches in `checkout`, read NUL-separated:
   without -z, git quotes a name with non-ASCII characters, which then names
@@ -72,8 +99,7 @@
   form would read heads/<name> for a branch whose name a tag or a remote ref
   shares, so the full ref is stripped of refs/heads/ instead."
   [io dir]
-  (let [{:keys [exit out]} (git io "-C" dir "symbolic-ref" "--quiet" "HEAD")]
-    (when (zero? exit) (str/replace-first (str/trim out) #"^refs/heads/" ""))))
+  (bgit/current-branch (str dir) (git-options io)))
 
 (defn- lines
   "The lines of `s` that are not blank; none for nil."
@@ -100,9 +126,11 @@
   common directory instead of the repository itself."
   [io dir]
   (when (fs/regular-file? (fs/path dir ".git") {:nofollow-links true})
-    (let [{:keys [exit out]} (git io "-C" dir "rev-parse" "--path-format=absolute" "--git-common-dir")]
-      (when (zero? exit)
-        (str (fs/canonicalize (str/trim out)))))))
+    (when-let [common (try (bgit/common-dir (str dir) (git-options io))
+                           (catch clojure.lang.ExceptionInfo e
+                             (when-not (= :briko.git/not-a-repository (:type (ex-data e)))
+                               (throw e))))]
+      (str (fs/canonicalize common)))))
 
 (defn clone-url
   "The URL `repository` is cloned from: its :url, else the scp-style
@@ -204,11 +232,13 @@
         checkouts (if worktrees-layout (map :path (worktrees io dir)) [(str dir)])
         beside (when worktrees-layout (strays dir (worktrees io dir)))
         dirty (for [checkout checkouts
-                    :let [{:keys [exit out err]} (git io "-C" checkout "status" "--porcelain")]
-                    :when (or (not (zero? exit)) (seq (lines out)))]
-                (if (zero? exit)
-                  (str checkout " has uncommitted changes or untracked files")
-                  (str "git status fails in " checkout ": " (str/trim err))))
+                    :let [found (try (seq (changes io checkout :normal))
+                                     (catch clojure.lang.ExceptionInfo e
+                                       (or (not-empty (:err (ex-data e))) (ex-message e))))]
+                    :when found]
+                (if (string? found)
+                  (str "git status fails in " checkout ": " found)
+                  (str checkout " has uncommitted changes or untracked files")))
         stash-ref (run "for-each-ref" "refs/stash")
         stash (cond
                 (:failed stash-ref) stash-ref
@@ -253,10 +283,7 @@
 (defn- local-paths
   "The paths with uncommitted changes in `checkout`, untracked ones included."
   [io checkout]
-  (->> (concat (str/split (:out (git io "-C" checkout "diff" "--name-only" "--no-renames" "-z" "HEAD")) #"\u0000")
-               (str/split (:out (git io "-C" checkout "ls-files" "--others" "--exclude-standard" "-z")) #"\u0000"))
-       (remove str/blank?)
-       set))
+  (into #{} (comp (mapcat (fn [{:keys [path from]}] [path from])) (remove nil?)) (changes io checkout :all)))
 
 (defn- ignored-in-the-way
   "The ignored files of `checkout` that `target` starts tracking, which a
@@ -300,7 +327,7 @@
   top of the stash is compared before and after, so an older entry is never
   taken for this one."
   [io checkout]
-  (let [top #(str/trim (:out (git io "-C" checkout "rev-parse" "--verify" "--quiet" "refs/stash")))
+  (let [top #(rev io checkout "refs/stash")
         before (top)]
     (git! io "-C" checkout "stash" "push" "--include-untracked" "--quiet" "--message" "aro update")
     (let [after (top)]
@@ -326,7 +353,7 @@
   [io checkout head stash]
   (git! io "-C" checkout "reset" "--hard" "--quiet" head)
   (when stash
-    (when (zero? (:exit (git io "-C" checkout "rev-parse" "--verify" "--quiet" (str stash "^3"))))
+    (when (rev io checkout (str stash "^3"))
       (doseq [file (remove str/blank? (str/split (git! io "-C" checkout "ls-tree" "-r" "-z" "--name-only" (str stash "^3")) #"\u0000"))]
         (fs/delete-if-exists (fs/path checkout file))))
     (when-not (unstash! io checkout stash)
@@ -351,7 +378,7 @@
       (let [{:keys [target] :as followed} (target-of io checkout branch default-branch)]
         (cond
           (:skip followed) (skip (:skip followed))
-          (not (zero? (:exit (git io "-C" checkout "rev-parse" "--verify" "--quiet" (str target "^{commit}"))))) (skip (str target " does not exist"))
+          (nil? (rev io checkout (str target "^{commit}"))) (skip (str target " does not exist"))
           :else
           (let [[ahead behind] (map parse-long (str/split (git! io "-C" checkout "rev-list" "--left-right" "--count" (str "HEAD..." target)) #"\s+"))]
             (cond
@@ -362,7 +389,7 @@
               (skip (str target " starts tracking ignored files it would overwrite: " (str/join ", " (ignored-in-the-way io checkout target))))
 
               :else
-              (let [head (str/trim (git! io "-C" checkout "rev-parse" "HEAD"))
+              (let [head (rev! io checkout "HEAD")
                     changed (local-paths io checkout)
                     stash (when (seq changed) (stash! io checkout))
                     moved (try (integrate! io checkout ahead target)
@@ -422,11 +449,6 @@
   [io gd sha]
   (zero? (:exit (git io "--git-dir" gd "cat-file" "-e" sha))))
 
-(defn- ancestor?
-  "Whether commit `a` is an ancestor of commit `b` in the repository `gd`."
-  [io gd a b]
-  (zero? (:exit (git io "--git-dir" gd "merge-base" "--is-ancestor" a b))))
-
 (defn branch-state
   "How the commit `mirror` of a mirror's branch relates to `origin`, the
   commit of origin's: :missing without one, else :equal, :behind, :ahead or
@@ -460,7 +482,7 @@
         {:keys [exit err]} (git io "--git-dir" gd "fetch" "--quiet" "--no-tags" "--no-recurse-submodules" "--no-write-fetch-head"
                                 mirror (str "+refs/heads/" branch ":" private))]
     (if (zero? exit)
-      (let [sha (git! io "--git-dir" gd "rev-parse" private)]
+      (let [sha (rev! io gd private)]
         (git! io "--git-dir" gd "update-ref" "-d" private)
         {:sha sha})
       {:failed (str/trim err)})))
@@ -487,13 +509,16 @@
                                {:sha mirror-sha}
                                (fetch-mirror-branch! io gd n mirror branch))
         warn (fn [& parts] {:status :warned :message (str/join parts)})
-        state (when-not failed (branch-state io gd origin sha))
+        [state compare-failed] (when-not failed
+                                 (try [(branch-state io gd origin sha)]
+                                      (catch clojure.lang.ExceptionInfo e [:failed (ex-message e)])))
         pushed (fn [message]
                  (if-let [err (push-refs! io gd mirror {(str "refs/heads/" branch) origin})]
                    (warn "pushing " branch " to " mirror " failed: " err)
                    {:status :updated :message message}))]
     (case state
       nil (warn "fetching " branch " of " mirror " failed: " failed)
+      :failed (warn "comparing " branch " of " mirror " with origin's failed: " compare-failed)
       :equal nil
       :missing (pushed (str "created " branch " on " mirror " at " origin))
       :behind (pushed (str "fast-forwarded " branch " on " mirror " from " sha " to " origin))
@@ -558,7 +583,7 @@
     (not (layout-on-disk io dir)) {:status :missing :message "not cloned"}
     :else
     (let [gd (git-dir dir)
-          origin (str/trim (:out (git io "--git-dir" gd "rev-parse" "--verify" "--quiet" (str "refs/remotes/origin/" branch "^{commit}"))))
+          origin (rev io gd (str "refs/remotes/origin/" branch "^{commit}"))
           warned (fn [message] {:status :done :mirrors [{:status :warned :message message}]})]
       (if (str/blank? origin)
         (warned (str "origin/" branch " does not exist, so no mirror is synced"))
@@ -649,8 +674,8 @@
   merged."
   [io checkout branch target]
   (let [ref (str "refs/heads/" branch)
-        tip (git! io "-C" checkout "rev-parse" ref)]
-    (and (zero? (:exit (git io "-C" checkout "merge-base" "--is-ancestor" tip target)))
+        tip (rev! io checkout ref)]
+    (and (ancestor? io checkout tip target)
          (or (some #(re-find #"^(commit|cherry-pick|revert)" %)
                    (lines (:out (git io "-C" checkout "reflog" "show" "--format=%gs" ref))))
              (= "[gone]" (git! io "-C" checkout "for-each-ref" "--format=%(upstream:track)" ref))
@@ -664,7 +689,7 @@
   (if (= :plain layout)
     default-branch
     (let [name (str (fs/file-name checkout))]
-      (when (zero? (:exit (git io "-C" checkout "rev-parse" "--verify" "--quiet" (str "refs/heads/" name))))
+      (when (rev io checkout (str "refs/heads/" name))
         name))))
 
 (defn switch-merged!
@@ -683,11 +708,11 @@
         target (str "refs/remotes/origin/" default-branch)
         where (str (fs/file-name checkout))]
     (when (and branch home (not= branch home) (not= branch development) (not= branch default-branch)
-               (zero? (:exit (git io "-C" checkout "rev-parse" "--verify" "--quiet" target)))
+               (rev io checkout target)
                (merged-into? io checkout branch target))
-      (let [tip (subs (git! io "-C" checkout "rev-parse" "HEAD") 0 12)
+      (let [tip (subs (rev! io checkout "HEAD") 0 12)
             home-ref (str "refs/heads/" home)
-            has-home (zero? (:exit (git io "-C" checkout "rev-parse" "--verify" "--quiet" home-ref)))
+            has-home (some? (rev io checkout home-ref))
             skip (fn [why] {:status :skipped :branch branch :tip tip
                             :message (str where " stays on " branch ", which origin merged: " why)})
             others (set (for [{:keys [path branch]} (worktrees io dir)
@@ -697,7 +722,7 @@
         (cond
           (in-progress? io checkout) (skip "a merge or rebase is in progress")
           (others home) (skip (str home " is checked out in another worktree"))
-          (seq (lines (git! io "--no-optional-locks" "-C" checkout "status" "--porcelain" "--untracked-files=no"))) (skip "it has uncommitted changes")
+          (seq (changes io checkout :no)) (skip "it has uncommitted changes")
           (and has-home (seq (ignored-in-the-way io checkout (str "HEAD.." home-ref))))
           (skip (str home " tracks ignored files the switch would overwrite: " (str/join ", " (ignored-in-the-way io checkout (str "HEAD.." home-ref)))))
           (busy io checkout) (skip (busy io checkout))
@@ -729,7 +754,7 @@
   (if-let [layout (layout-on-disk io dir)]
     (let [gd (git-dir dir)
           target (str "refs/remotes/origin/" branch)
-          ready (zero? (:exit (git io "--git-dir" gd "rev-parse" "--verify" "--quiet" target)))
+          ready (some? (rev io gd target))
           _ (when-not dry-run (git! io "--git-dir" gd "worktree" "prune"))
           checkouts (if (= :plain layout) [(str dir)] (map :path (worktrees io dir)))
           switches (when (and switch-merged ready)
@@ -745,10 +770,10 @@
                           :let [[name track] (str/split line #" " 2)]
                           :when (not (protected name))]
                       {:name name :gone (= "[gone]" track)})
-              merged? #(zero? (:exit (git io "--git-dir" gd "merge-base" "--is-ancestor" (str "refs/heads/" (:name %)) target)))
+              merged? #(ancestor? io gd (str "refs/heads/" (:name %)) target)
               {deleted true others false} (group-by (comp boolean merged?) local)
               tips (into {} (for [{:keys [name]} deleted]
-                              [name (subs (git! io "--git-dir" gd "rev-parse" (str "refs/heads/" name)) 0 12)]))]
+                              [name (subs (rev! io gd (str "refs/heads/" name)) 0 12)]))]
           (when-not dry-run
             (doseq [{:keys [name]} deleted]
               (git! io "--git-dir" gd "branch" "--delete" "--force" name)))
@@ -840,7 +865,8 @@
       (when (in-progress? io (:path kept))
         (throw (ex-info (str (:path kept) " has a merge or rebase in progress") {:aro/problem :layout})))
       (when-let [held (seq (for [{:keys [path]} others
-                                 file (concat (remove str/blank? (str/split-lines (git! io "-C" path "status" "--porcelain" "--untracked-files=all")))
+                                 file (concat (for [{:keys [status from] changed :path} (changes io path :all)]
+                                                (str status " " (when from (str from " -> ")) changed))
                                               (map #(str "!! " %) (remove str/blank? (str/split-lines (git! io "-C" path "ls-files" "--others" "--ignored" "--exclude-standard" "--directory")))))]
                              (str path ": " file)))]
         (throw (ex-info (str dir " has worktrees whose files removing them would delete:\n  " (str/join "\n  " held))
