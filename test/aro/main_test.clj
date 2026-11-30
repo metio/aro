@@ -217,9 +217,27 @@
                               config []))))
     (is (= [["commit-and-push" (path "inventory.edn") "{unknown}"]] (mapv :argv (fake/calls runner)))
         "known placeholders are replaced, unknown ones stay")
-    (is (= {:timeout-ms :none :in nil :inherit-err? true}
-           (select-keys (:opts (first (fake/calls runner))) [:timeout-ms :in :inherit-err?])))
+    (is (= {:timeout-ms :none :in nil :err :inherit}
+           (select-keys (:opts (first (fake/calls runner))) [:timeout-ms :in :err])))
     (is (str/ends-with? (str out) "pushed\n") "the hook's stdout is printed")))
+
+(deftest a-hook-prints-its-lines-while-it-runs
+  (let [config {:inventory (path "inventory.edn")
+                :hooks {:fetched ["sh" "-c" (str "echo first; while [ ! -e " (path "go") " ]; do sleep 0.05; done; echo second")]}
+                :sources [{:id "a" :github {:org "a"}}]}
+        out (java.io.StringWriter.)
+        transport (forge {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
+                          [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]})
+        done (future (binding [*out* out] (main/fetch! (s/io {:transport transport}) config [])))]
+    (loop [n 0]
+      (when (and (< n 200) (not (str/includes? (str out) "first")))
+        (Thread/sleep 50)
+        (recur (inc n))))
+    (is (str/includes? (str out) "first\n") "the first line arrived before the hook ended")
+    (is (not (realized? done)))
+    (spit (path "go") "")
+    (is (true? (deref done 10000 ::timeout)))
+    (is (str/ends-with? (str out) "first\nsecond\n"))))
 
 (deftest the-token-command-runs-through-the-runner-of-io
   (let [runner (fake/runner [[["pass" "show" "a"] {:out "tok\n"}]])
