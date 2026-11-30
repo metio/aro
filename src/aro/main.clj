@@ -26,6 +26,7 @@
             [briko.inventory :as inventory]
             [briko.process :as process]
             [briko.ssh-tunnel :as ssh-tunnel]
+            [briko.template :as template]
             [briko.terminal :as terminal]
             [briko.text :as text]
             [clojure.pprint :as pprint]
@@ -114,13 +115,16 @@
 (defn- run-hook!
   "Runs the hook of `event`, if any, through briko.process with the :runner
   of `io`, and returns whether it succeeded. The hook is an argv whose
-  `{key}` placeholders take the values of `replacements`; it runs without a
-  deadline and with stdin closed, its stderr goes to aro's stderr and each
-  line of its stdout is printed as the hook writes it. A program that
-  cannot be started fails like one that exits non-zero."
+  `{key}` placeholders take the values of `replacements` in one pass
+  (briko.template), so a value holding `{inventory}` arrives as written, and
+  any other `{name}` stays as written; it runs without a deadline and with
+  stdin closed, its stderr goes to aro's stderr and each line of its stdout
+  is printed as the hook writes it. A program that cannot be started fails
+  like one that exits non-zero."
   [io config event replacements]
   (if-let [command (get-in config [:hooks event])]
-    (let [argv (mapv #(reduce-kv (fn [s k v] (str/replace s (str "{" (name k) "}") (str v))) % replacements) command)
+    (let [argv (template/render-argv (mapv str command) (update-vals replacements str)
+                                     {:keys (set (keys replacements)) :unknown :keep})
           ;; Only the lines are wanted, so nothing is captured.
           {:keys [exit launched?]} (process/run argv {:runner (:runner io) :timeout-ms :none :err :inherit
                                                       :max-out-bytes 0

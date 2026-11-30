@@ -239,6 +239,18 @@
     (is (true? (deref done 10000 ::timeout)))
     (is (str/ends-with? (str out) "first\nsecond\n"))))
 
+(deftest a-hook-value-holding-a-placeholder-arrives-as-written
+  (let [runner (fake/runner [[(fn [_] true) {:exit 0 :out ""}]])
+        inventory (path "{inventory}.edn")
+        config {:inventory inventory :hooks {:fetched ["commit-and-push" "{inventory}"]}
+                :sources [{:id "a" :github {:org "a"}}]}]
+    (binding [*out* (java.io.StringWriter.)]
+      (is (true? (main/fetch! (s/io {:runner runner
+                                     :transport (forge {"https://api.github.com/orgs/a/repos?type=all&per_page=100&page=1"
+                                                        [{:name "x" :full_name "a/x" :default_branch "main" :topics []}]})})
+                              config []))))
+    (is (= [["commit-and-push" inventory]] (mapv :argv (fake/calls runner))))))
+
 (deftest the-token-command-runs-through-the-runner-of-io
   (let [runner (fake/runner [[["pass" "show" "a"] {:out "tok\n"}]])
         config {:inventory (path "inventory.edn")
