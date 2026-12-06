@@ -17,6 +17,7 @@
   other answer with briko.http.json's or briko.http's refusals."
   (:require [briko.http.json :as hjson]
             [briko.secret :as secret]
+            [briko.ssh-tunnel :as ssh-tunnel]
             [clojure.string :as str])
   (:import (java.net URI URLEncoder)
            (java.nio.charset StandardCharsets)))
@@ -41,6 +42,37 @@
         (let [api (some-> (:url github) host-of)]
           (if (or (nil? api) (= "api.github.com" api)) "github.com" api)))
       (some-> (or (:url gitlab) (:url forgejo)) host-of)))
+
+(defn- forge-key
+  "The key of `source` naming its forge: :github, :gitlab or :forgejo."
+  [source]
+  (some #(when (get source %) %) [:github :gitlab :forgejo]))
+
+(defn through-tunnel
+  "[source opts]: the source to list and the briko.http.json options that
+  reach it through a tunnel forwarding the loopback `port`, or `source`
+  and {} without a port.
+
+  An https forge is dialled at the port, while TLS still verifies its
+  name. briko.http sends plain http to loopback alone, so a plain http
+  forge is asked at http://127.0.0.1:PORT with the path of its URL,
+  keeping its host in the records. Between the two ends the request
+  travels inside the SSH connection, whose host key ssh checked. Such a
+  forge writes its own external URL into its Link headers, an origin the
+  request did not go to, so its pages are counted instead of followed."
+  [source port]
+  (let [k (forge-key source)
+        url (some-> (get-in source [k :url]) URI.)]
+    (cond
+      (nil? port) [source {}]
+
+      (and url (= "http" (some-> (.getScheme url) str/lower-case)))
+      [(-> source
+           (assoc :host (source-host source))
+           (assoc-in [k :url] (str "http://127.0.0.1:" port (.getRawPath url))))
+       {:links :ignore}]
+
+      :else [source (ssh-tunnel/connect-to port)])))
 
 (defn token
   "The token of `source`: the first line its :token-command prints, or nil
@@ -117,7 +149,7 @@
   "The repository records of `source`, each path once, since a repository
   created or deleted during the listing shifts the pages under it. `opts`
   are briko.http.json options laid over `limits`, such as :transport, the
-  :connect-to of a tunnel or the :clock retries wait on. A source's :host
+  options `through-tunnel` answers or the :clock retries wait on. A source's :host
   replaces the host
   of its URL in the records, for a forge reached through another address.
   A GitHub, Forgejo or GitLab user with a token lists the repositories the
