@@ -298,6 +298,35 @@
       (is (every? #(= {:host "127.0.0.1" :port port} (:connect-to %)) (http-fake/calls transport))))
     (is (= ["g/a"] (map :path (get-in (inventory/read-file (path "inventory.edn")) [:sources "gl"]))))))
 
+(deftest a-tunnelled-plain-http-forge-is-asked-at-the-forwarded-loopback-port
+  (testing "briko.http sends plain http to loopback only, and the forge's Link header names its external URL"
+    (let [runner (forwarding-ssh)
+          transport (http-fake/transport
+                     [[(constantly true)
+                       (fn [{:keys [url]}]
+                         (if (str/ends-with? url "&page=1")
+                           {:status 200
+                            :headers {"content-type" "application/json"
+                                      "link" "<http://git.example.org:443/api/v4/groups/g/projects?page=2>; rel=\"next\""}
+                            :body "[{\"path\":\"a\",\"path_with_namespace\":\"g/a\",\"namespace\":{\"full_path\":\"g\"},\"topics\":[]}]"}
+                           {:status 200 :headers {"content-type" "application/json"} :body "[]"}))]])
+          config {:inventory (path "inventory.edn")
+                  :sources [{:id "gl" :gitlab {:url "http://git.example.org" :group "g"}
+                             :tunnel {:ssh "admin@git.example.org" :target "127.0.0.1:8080"}}]}]
+      (binding [*out* (java.io.StringWriter.)]
+        (is (true? (main/fetch! (s/io {:runner runner :transport transport}) config []))))
+      (let [[ssh] (fake/calls runner)
+            port (parse-long (second (str/split (second (drop-while #(not= "-L" %) (:argv ssh))) #":")))
+            calls (http-fake/calls transport)]
+        (is (= [(str "http://127.0.0.1:" port "/api/v4/groups/g/projects?include_subgroups=true&with_shared=false&order_by=path&sort=asc&per_page=100&page=1")
+                (str "http://127.0.0.1:" port "/api/v4/groups/g/projects?include_subgroups=true&with_shared=false&order_by=path&sort=asc&per_page=100&page=2")]
+               (mapv :url calls))
+            "pages are counted on the forwarded port instead of following the external Link")
+        (is (not-any? :connect-to calls)))
+      (is (= [{:host "git.example.org" :path "g/a"}]
+             (map #(select-keys % [:host :path]) (get-in (inventory/read-file (path "inventory.edn")) [:sources "gl"])))
+          "the records keep the forge's host"))))
+
 (deftest a-tunnel-that-fails-fails-its-source
   (let [runner (fake/runner [[(fn [argv] (= "ssh" (first argv))) {:exit 255 :err "Permission denied (publickey)."}]])
         transport (forge {})

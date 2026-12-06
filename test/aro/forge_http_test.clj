@@ -317,6 +317,30 @@
       (let [e (refusal-of #(forge/list-repositories (github-source) (serve (constantly {:status 503}) {:clock (http-fake/clock)}) token))]
         (is (= ::hjson/server (:type (ex-data e))))))))
 
+(deftest through-tunnel-picks-the-route-by-the-forge-scheme
+  (testing "without a port the source goes as it is"
+    (is (= [(github-source) {}] (forge/through-tunnel (github-source) nil))))
+  (testing "an https forge is dialled at the port, its name kept for TLS"
+    (is (= [(github-source) {:connect-to {:host "127.0.0.1" :port 4711}}]
+           (forge/through-tunnel (github-source) 4711))))
+  (testing "a plain http forge is asked at the loopback port, its host kept for the records"
+    (is (= [{:id "gl" :host "git.aro.test" :gitlab {:url "http://127.0.0.1:4711/gitlab" :group "g"}} {:links :ignore}]
+           (forge/through-tunnel {:id "gl" :gitlab {:url "http://git.aro.test:8080/gitlab" :group "g"}} 4711)))
+    (is (= "clone.aro.test"
+           (:host (first (forge/through-tunnel {:id "f" :host "clone.aro.test" :forgejo {:url "HTTP://git.aro.test" :org "o"}} 4711))))
+        "a :host the source names wins")))
+
+(deftest a-tunnel-reaches-a-plain-http-forge-on-loopback-and-counts-its-pages
+  (let [[source route] (forge/through-tunnel {:id "gl" :gitlab {:url "http://git.aro.test" :group "g"}} 4711)
+        opts (serve (gitlab 200) route)
+        records (forge/list-repositories source opts token)]
+    (is (= 198 (count records)))
+    (is (every? #(= "git.aro.test" (:host %)) records))
+    (is (= [1 2 3] (map #(parse-long (get (query (:url %)) "page")) (hops opts)))
+        "the Link header names another origin, so pages are counted to the empty one")
+    (is (every? #(str/starts-with? (:url %) "http://127.0.0.1:4711/api/v4/") (hops opts)))
+    (is (every? #(= (str "Bearer " token) (get-in % [:headers "authorization"])) (hops opts)))))
+
 (deftest a-tunnel-reaches-an-https-forge-by-its-own-name
   (testing "the request goes to the forwarded port, while TLS, SNI and Host use the forge's name"
     (let [opts (serve (gitlab 150) {:connect-to {:host "127.0.0.1" :port 4711}})

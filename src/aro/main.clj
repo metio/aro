@@ -159,9 +159,10 @@
                     (try
                       (let [records (ssh-tunnel/with-tunnel (:tunnel source) {:runner (:runner io)}
                                       (fn [port]
-                                        (forge/list-repositories source
-                                                                 (merge (select-keys io [:transport :clock]) (ssh-tunnel/connect-to port))
-                                                                 (forge/token source (:runner io)))))]
+                                        (let [[listed route] (forge/through-tunnel source port)]
+                                          (forge/list-repositories listed
+                                                                   (merge (select-keys io [:transport :clock]) route)
+                                                                   (forge/token source (:runner io))))))]
                         (ok (:id source) ": " (count records) " repositories")
                         [(:id source) records])
                       (catch Exception e
