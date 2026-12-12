@@ -117,11 +117,12 @@
   of `io`, and returns whether it succeeded. The hook is an argv whose
   `{key}` placeholders take the values of `replacements` in one pass
   (briko.template), so a value holding `{inventory}` arrives as written, and
-  any other `{name}` stays as written; it runs without a deadline and with
-  stdin closed, its stderr goes to aro's stderr and each line of its stdout
-  is printed as the hook writes it. A program that cannot be started fails
-  like one that exits non-zero."
-  [io config event replacements]
+  any other `{name}` stays as written; it runs without a shell, without a
+  deadline and with stdin closed, its stderr goes to aro's stderr and each
+  line of its stdout is printed as the hook writes it. A program that cannot
+  be started fails like one that exits non-zero. The error names `subject`,
+  when given, as what the hook ran for."
+  [io config event replacements & {:keys [subject]}]
   (if-let [command (get-in config [:hooks event])]
     (let [argv (template/render-argv (mapv str command) (update-vals replacements str)
                                      {:keys (set (keys replacements)) :unknown :keep})
@@ -129,10 +130,11 @@
           {:keys [exit launched?]} (process/run argv {:runner (:runner io) :timeout-ms :none :err :inherit
                                                       :max-out-bytes 0
                                                       :on-out-line (bound-fn [line] (println line) (flush))})]
-      (cond
-        (not launched?) (do (error "the " (name event) " hook cannot run: " (first argv) " cannot be started") false)
-        (zero? exit) true
-        :else (do (error "the " (name event) " hook exited with " exit) false)))
+      (let [prefix (str (when subject (str subject ": ")) "the " (name event) " hook ")]
+        (cond
+          (not launched?) (do (error prefix "cannot run: " (first argv) " cannot be started") false)
+          (zero? exit) true
+          :else (do (error prefix "exited with " exit) false))))
     true))
 
 (defn- read-inventory
@@ -247,9 +249,11 @@
 (defn clone-all!
   "Clones the repositories of `repositories` that are missing, one at a time
   and at most `max` of them, so that a run with many missing ones leaves the
-  rest to later runs. `delay` seconds pass between two clones. Returns
-  whether none failed."
-  [io repositories max delay & {:keys [sleep!] :or {sleep! #(Thread/sleep (long (* 1000 %)))}}]
+  rest to later runs. `delay` seconds pass between two clones. After each
+  clone the :cloned hook of `config` runs with the clone's absolute path as
+  {path} and the repository's id as {repo}; a hook that fails fails that
+  clone, and the next one is still made. Returns whether none failed."
+  [io config repositories max delay & {:keys [sleep!] :or {sleep! #(Thread/sleep (long (* 1000 %)))}}]
   (let [missing (remove (comp (partial git/layout-on-disk io) :dir) repositories)
         [now later] (if max (split-at max missing) [missing []])
         success (reduce (fn [success [i r]]
@@ -258,7 +262,9 @@
                           (try
                             (git/clone! io r)
                             (ok "cloned " (:id r) " into " (:dir r))
-                            success
+                            (and (run-hook! io config :cloned {:path (str (fs/absolutize (:dir r))) :repo (:id r)}
+                                            :subject (:id r))
+                                 success)
                             (catch Exception e
                               (error (:id r) ": " (ex-message e))
                               false)))
@@ -454,7 +460,7 @@
                                    (if (:dirs opts) (list-dirs! io found) (list! found)))
                           "generate" (generate! config opts)
                           "compare" (compare! io config opts)
-                          "clone" (clone-all! io (model/find-repositories (repositories config) args) (:max opts) (or (:delay opts) (:delay config)))
+                          "clone" (clone-all! io config (model/find-repositories (repositories config) args) (:max opts) (or (:delay opts) (:delay config)))
                           "update" (update-all! io config (model/find-repositories (repositories config) args) (:jobs opts))
                           "mirror" (mirror-all! io (model/find-repositories (repositories config) args) (:jobs opts))
                           "maintain" (maintain-all! io (model/find-repositories (repositories config) args) opts)

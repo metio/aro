@@ -10,6 +10,7 @@
             [briko.http.fake :as http-fake]
             [briko.inventory :as inventory]
             [briko.json :as json]
+            [briko.process :as process]
             [briko.process.fake :as fake]
             [briko.terminal.fake :as terminal-fake]
             [clojure.string :as str]
@@ -38,17 +39,125 @@
         repositories (mapv (fn [name upstream] {:id name :url (:url upstream) :dir (path "clones" name) :layout :plain :branch "main"})
                            ["a" "b" "c"] upstreams)
         cloned #(set (filter (fn [name] (fs/exists? (path "clones" name ".git"))) ["a" "b" "c"]))]
-    (is (main/clone-all! (s/io) repositories 2 nil))
+    (is (main/clone-all! (s/io) {} repositories 2 nil))
     (is (= #{"a" "b"} (cloned)))
-    (is (main/clone-all! (s/io) repositories 2 nil))
+    (is (main/clone-all! (s/io) {} repositories 2 nil))
     (is (= #{"a" "b" "c"} (cloned)))))
 
 (deftest cloning-waits-the-delay-between-two-clones
   (let [repositories (mapv (fn [name] {:id name :url (:url (s/upstream! name {"README" "hello\n"})) :dir (path "clones" name) :layout :plain :branch "main"})
                            ["a" "b" "c"])
         sleeps (atom [])]
-    (is (main/clone-all! (s/io) repositories nil 30 :sleep! #(swap! sleeps conj %)))
+    (is (main/clone-all! (s/io) {} repositories nil 30 :sleep! #(swap! sleeps conj %)))
     (is (= [30 30] @sleeps))))
+
+(defn- recorder!
+  "An executable that appends its arguments to `file`, separated by tabs,
+  one line per run, and exits with 1 when its first argument is `fail`."
+  [file]
+  (let [program (path "record")]
+    (spit program (str "#!/bin/sh\n"
+                       "for a in \"$@\"; do printf '%s\\t' \"$a\" >> '" file "'; done\n"
+                       "printf '\\n' >> '" file "'\n"
+                       "[ \"$1\" != fail ]\n"))
+    (.setExecutable (fs/file program) true)
+    program))
+
+(defn- recorded
+  "The runs `recorder!` wrote to `file`, each a vector of its arguments."
+  [file]
+  (if (fs/exists? file)
+    (mapv #(vec (str/split % #"\t")) (str/split-lines (slurp file)))
+    []))
+
+(defn- missing-repositories
+  "Repositories named `names`, each with an upstream of its own and a
+  directory below clones that does not exist yet."
+  [names]
+  (mapv (fn [name] {:id name :url (:url (s/upstream! name {"README" "hello\n"})) :dir (path "clones" name) :layout :plain :branch "main"})
+        names))
+
+(deftest the-cloned-hook-gets-the-path-and-the-repo-of-each-clone
+  (let [record (recorder! (path "runs"))
+        repositories (missing-repositories ["github.com:a/x" "github.com:a/y"])
+        config {:hooks {:cloned [record "{repo}" "--dir={path}" "{unknown}"]}}]
+    (binding [*out* (java.io.StringWriter.)]
+      (is (true? (main/clone-all! (s/io) config repositories nil nil))))
+    (is (= [["github.com:a/x" (str "--dir=" (path "clones" "github.com:a/x")) "{unknown}"]
+            ["github.com:a/y" (str "--dir=" (path "clones" "github.com:a/y")) "{unknown}"]]
+           (recorded (path "runs"))))))
+
+(deftest the-cloned-hook-runs-only-for-clones-this-run-made
+  (let [record (recorder! (path "runs"))
+        [old new :as repositories] (missing-repositories ["old" "new"])
+        config {:hooks {:cloned [record "{repo}"]}}]
+    (git/clone! (s/io) old)
+    (binding [*out* (java.io.StringWriter.)]
+      (is (true? (main/clone-all! (s/io) config repositories nil nil)))
+      (is (= [["new"]] (recorded (path "runs"))) "the existing clone gets no run")
+      (is (true? (main/clone-all! (s/io) config repositories nil nil)))
+      (is (true? (main/update-all! (s/io) config repositories 2))))
+    (is (= [["new"]] (recorded (path "runs"))) "neither a second clone nor an update runs it")
+    (is (fs/exists? (path "clones" (:id new) ".git")))))
+
+(deftest the-cloned-hook-is-not-run-through-a-shell
+  (let [record (recorder! (path "runs"))
+        repositories (missing-repositories ["a"])
+        config {:hooks {:cloned [record "{repo}" (str "$(touch " (path "boom") ")") "; touch boom" "*"]}}]
+    (binding [*out* (java.io.StringWriter.)]
+      (is (true? (main/clone-all! (s/io) config repositories nil nil))))
+    (is (= [["a" (str "$(touch " (path "boom") ")") "; touch boom" "*"]] (recorded (path "runs"))))
+    (is (not (fs/exists? (path "boom"))))))
+
+(deftest the-cloned-hook-runs-through-the-runner-of-io
+  ;; git runs for real behind the fake, which answers only the hook
+  (let [runner (fake/runner [[(fn [argv] (= "ready" (first argv))) {:exit 0 :out "made ready\n"}]]
+                            {:unmatched (fn [argv opts] (select-keys (process/run argv (select-keys opts [:dir :env :extra-env :in :timeout-ms])) [:exit :out :err]))})
+        repositories (missing-repositories ["a"])
+        config {:hooks {:cloned ["ready" "{path}"]}}
+        out (java.io.StringWriter.)]
+    (binding [*out* out]
+      (is (true? (main/clone-all! (s/io {:runner runner}) config repositories nil nil))))
+    (let [hook (last (fake/calls runner))]
+      (is (= ["ready" (path "clones" "a")] (:argv hook)))
+      (is (= {:timeout-ms :none :in nil :err :inherit} (select-keys (:opts hook) [:timeout-ms :in :err]))))
+    (is (str/ends-with? (str out) "made ready\n") "the hook's stdout is printed")))
+
+(deftest a-failing-cloned-hook-fails-that-clone-and-the-others-are-made
+  (let [record (recorder! (path "runs"))
+        repositories (missing-repositories ["fail" "b" "c"])
+        config {:hooks {:cloned [record "{repo}"]}}
+        err (java.io.StringWriter.)]
+    (binding [*out* (java.io.StringWriter.) *err* err]
+      (is (false? (main/clone-all! (s/io) config repositories nil nil))))
+    (is (= [["fail"] ["b"] ["c"]] (recorded (path "runs"))))
+    (is (every? #(fs/exists? (path "clones" % ".git")) ["fail" "b" "c"]))
+    (is (= "[ERROR] fail: the cloned hook exited with 1\n" (str err)))))
+
+(deftest a-cloned-hook-that-cannot-start-fails-every-clone
+  (let [repositories (missing-repositories ["a" "b"])
+        config {:hooks {:cloned [(path "no-such-hook") "{path}"]}}
+        err (java.io.StringWriter.)]
+    (binding [*out* (java.io.StringWriter.) *err* err]
+      (is (false? (main/clone-all! (s/io) config repositories nil nil))))
+    (is (every? #(fs/exists? (path "clones" % ".git")) ["a" "b"]))
+    (is (= [(str "[ERROR] a: the cloned hook cannot run: " (path "no-such-hook") " cannot be started")
+            (str "[ERROR] b: the cloned hook cannot run: " (path "no-such-hook") " cannot be started")]
+           (str/split-lines (str err))))))
+
+(deftest a-failing-cloned-hook-makes-aro-clone-exit-non-zero
+  (let [upstream (s/upstream! "x" {"README" "hello\n"})]
+    ;; aro clones example.org:a/x, which git's own config sends to the upstream
+    (s/git (path) "config" "--file" (path "gitconfig") (str "url." (:url upstream) ".insteadOf") "example.org:a/x")
+    (spit (path "config.edn")
+          (pr-str {:git-root (path "git") :inventory (path "inventory.edn") :manifest (path "generated")
+                   :airmux-dir (path "airmux") :sesh-file (path "sesh.toml") :ttt-dir (path "ttt")
+                   :add [{:id "example.org:a/x"}]
+                   :repositories {"example.org:a/x" {:dir (path "clones" "x")}}
+                   :hooks {:cloned ["false"]}}))
+    (binding [*out* (java.io.StringWriter.) *err* (java.io.StringWriter.)]
+      (is (= 1 (main/run ["--config" (path "config.edn") "clone"] (s/io)))))
+    (is (fs/exists? (path "clones" "x" ".git")))))
 
 (deftest a-failing-source-keeps-its-previous-records
   (let [config {:inventory (path "inventory.edn")
