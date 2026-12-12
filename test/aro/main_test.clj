@@ -110,8 +110,9 @@
     (is (not (fs/exists? (path "boom"))))))
 
 (deftest the-cloned-hook-runs-through-the-runner-of-io
+  ;; git runs for real behind the fake, which answers only the hook
   (let [runner (fake/runner [[(fn [argv] (= "ready" (first argv))) {:exit 0 :out "made ready\n"}]]
-                            {:unmatched (fn [argv opts] (select-keys (process/run argv (dissoc opts :runner)) [:exit :out :err]))})
+                            {:unmatched (fn [argv opts] (select-keys (process/run argv (select-keys opts [:dir :env :extra-env :in :timeout-ms])) [:exit :out :err]))})
         repositories (missing-repositories ["a"])
         config {:hooks {:cloned ["ready" "{path}"]}}
         out (java.io.StringWriter.)]
