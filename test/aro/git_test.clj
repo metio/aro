@@ -516,8 +516,55 @@
         (is (= before (branches dir)))))
     (let [result (git/prune-branches! (s/io) r false)]
       (is (= #{"merged" "landed"} (set (:deleted result))))
-      (is (= [{:branch "abandoned" :message "its upstream is gone and it holds 1 commit origin/main lacks"}] (:kept result)))
+      (is (= [{:branch "abandoned" :message "its upstream is gone and it holds 1 commit origin/main lacks"}
+              {:branch "wip" :message "it has no upstream and holds 1 commit origin/main lacks"}]
+             (:kept result)))
       (is (= #{"main" "development" "current" "wip" "abandoned"} (branches dir))))))
+
+(deftest pruning-deletes-branches-whose-patches-origin-holds-under-new-ids
+  (let [upstream (s/upstream! "app" {"README" "hello\n"})
+        r (repository upstream :plain)
+        dir (path "clones" "app")
+        work (:work upstream)]
+    (git/clone! (s/io) r)
+    (doseq [[branch files] [["queued" ["a" "b"]] ["squashed" ["c" "d"]] ["open" ["e"]] ["tangled" ["f"]]]]
+      (s/git dir "switch" "--quiet" "-c" branch "main")
+      (doseq [file files]
+        (s/commit! dir file {file "x\n"}))
+      (s/git dir "push" "--quiet" "--set-upstream" "origin" branch))
+    (s/git dir "switch" "--quiet" "-c" "local" "main")
+    (s/commit! dir "local" {"local" "x\n"})
+    (s/git dir "switch" "--quiet" "main")
+    (s/push! upstream "meanwhile" {"meanwhile" "y\n"})
+    (s/git work "fetch" "--quiet" "origin")
+    (s/git work "cherry-pick" "origin/queued~1" "origin/queued")
+    (s/git work "merge" "--quiet" "--squash" "origin/squashed")
+    (s/git work "commit" "--quiet" "--message" "squashed")
+    (s/git work "cherry-pick" "origin/tangled")
+    (s/git work "push" "--quiet" "origin" "main" ":queued" ":squashed" ":tangled")
+    (s/git dir "fetch" "--quiet" "--prune" "origin")
+    (s/git dir "switch" "--quiet" "tangled")
+    (s/git dir "merge" "--quiet" "--no-edit" "origin/main~3")
+    (s/git dir "switch" "--quiet" "main")
+    (is (not= (s/git dir "rev-parse" "queued") (s/git dir "rev-parse" "origin/main~2"))
+        "origin holds the queued commits under new ids")
+    (let [kept [{:branch "local" :message "it has no upstream and holds 1 commit origin/main lacks"}
+                {:branch "open" :message "it holds 1 commit origin/main lacks"}
+                {:branch "squashed" :message "its upstream is gone and it holds 2 commits origin/main lacks"}
+                {:branch "tangled" :message "its upstream is gone and it holds 1 commit origin/main lacks"}]]
+      (testing "a dry run deletes nothing"
+        (let [before (branches dir)
+              result (git/prune-branches! (s/io) r true)]
+          (is (= ["queued"] (:deleted result)))
+          (is (= kept (:kept result)))
+          (is (= before (branches dir)))))
+      (let [tip (subs (s/git dir "rev-parse" "queued") 0 12)
+            result (git/prune-branches! (s/io) r false)]
+        (is (= ["queued"] (:deleted result)) "a branch whose every patch landed goes")
+        (is (= {"queued" tip} (:tips result)))
+        (is (= kept (:kept result))
+            "a squash, a merge commit and work origin never saw stay, each with what origin lacks")
+        (is (= #{"main" "local" "open" "squashed" "tangled"} (branches dir)))))))
 
 (deftest pruning-a-plain-clone-keeps-the-branches-of-its-linked-worktrees
   (let [upstream (s/upstream! "app" {"README" "hello\n"})
@@ -570,8 +617,9 @@
 
 (defn- merged-feature!
   "A clone in `layout` whose checkout `at` is on `feat`, which origin merged
-  and deleted while the clone's main stayed behind. `merge` is :merge-commit
-  or :fast-forward; with `upstream`, feat tracked origin/feat."
+  and deleted while the clone's main stayed behind. `merge` is
+  :merge-commit, :fast-forward or :rebase, which lands feat's commit under
+  a new id on top of another; with `upstream`, feat tracked origin/feat."
   [& {:keys [layout at merge upstream] :or {layout :plain merge :merge-commit}}]
   (let [up (s/upstream! "app" {"README" "hello\n"})
         r (repository up layout)
@@ -586,7 +634,9 @@
     (s/git work "fetch" "--quiet" "origin")
     (case merge
       :merge-commit (s/git work "merge" "--quiet" "--no-ff" "--no-edit" "origin/feat")
-      :fast-forward (s/git work "merge" "--quiet" "--ff-only" "origin/feat"))
+      :fast-forward (s/git work "merge" "--quiet" "--ff-only" "origin/feat")
+      :rebase (do (s/push! up "before" {"before" "z\n"})
+                  (s/git work "cherry-pick" "origin/feat")))
     (s/push! up "after" {"after" "y\n"})
     (s/git work "push" "--quiet" "origin" ":feat")
     (s/git dir "fetch" "--quiet" "--prune" "origin")
@@ -626,6 +676,40 @@
     (s/git (:dir r) "reflog" "expire" "--expire=now" "--all")
     (is (= [:switched] (map :status (:switches (prune-switching r)))))
     (is (= "main" (current-branch (:dir r))))))
+
+(deftest switching-moves-a-checkout-off-a-branch-a-rebasing-merge-landed
+  (let [r (merged-feature! :merge :rebase :upstream true)
+        dir (:dir r)]
+    (testing "a dry run changes nothing"
+      (let [result (prune-switching r :dry-run true)]
+        (is (= [{:status :switched :branch "feat" :message "would switch app from feat to main"}] (switched result)))
+        (is (= ["feat"] (:deleted result)))
+        (is (= "feat" (current-branch dir)))))
+    (let [result (prune-switching r)]
+      (is (= [:switched] (map :status (:switches result))))
+      (is (= ["feat"] (:deleted result)))
+      (is (= "main" (current-branch dir)))
+      (is (= #{"main"} (branches dir))))))
+
+(deftest switching-leaves-a-branch-whose-squash-merge-differs
+  (let [up (s/upstream! "app" {"README" "hello\n"})
+        r (repository up :plain)
+        dir (:dir r)
+        work (:work up)]
+    (git/clone! (s/io) r)
+    (s/git dir "switch" "--quiet" "-c" "feat")
+    (s/commit! dir "one" {"one" "x\n"})
+    (s/commit! dir "two" {"two" "x\n"})
+    (s/git dir "push" "--quiet" "--set-upstream" "origin" "feat")
+    (s/git work "fetch" "--quiet" "origin")
+    (s/git work "merge" "--quiet" "--squash" "origin/feat")
+    (s/git work "commit" "--quiet" "--message" "feat")
+    (s/git work "push" "--quiet" "origin" "main" ":feat")
+    (s/git dir "fetch" "--quiet" "--prune" "origin")
+    (let [result (prune-switching r)]
+      (is (= [] (:switches result)))
+      (is (= [] (:deleted result)))
+      (is (= "feat" (current-branch dir))))))
 
 (deftest switching-leaves-a-branch-that-only-followed-origin
   (let [up (s/upstream! "app" {"README" "hello\n"})

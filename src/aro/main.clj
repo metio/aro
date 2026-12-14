@@ -58,7 +58,7 @@
               {:name "maintain" :usage "maintain --schedule hourly|daily|weekly [REPO...] [--jobs N]"
                :desc "Run git's maintenance tasks for the schedule in every clone"}
               {:name "prune" :usage "prune [REPO...] [--dry-run] [--switch-merged] [--jobs N]"
-               :desc "Delete local branches whose commits the default branch of origin holds, and with --switch-merged first return checkouts on merged branches to their home branch"}
+               :desc "Delete local branches whose changes the default branch of origin holds, and with --switch-merged first return checkouts on merged branches to their home branch"}
               {:name "orphans" :usage "orphans [--delete]"
                :desc "List the clones below the git root that no repository names, and with --delete remove those without local work"}
               {:name "layout" :usage "layout REPO worktrees|plain [--keep BRANCH]"
