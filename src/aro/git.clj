@@ -664,22 +664,35 @@
     (or (when (zero? exit) (some->> out (re-find #"\{(\d+)\}") second parse-long))
         (parse-long (git! io "-C" checkout "log" "-1" "--format=%ct" "HEAD")))))
 
+(defn- lacking
+  "How many commits of `ref` carry a change `target` lacks, in the
+  repository git reaches with the arguments `at`. A commit whose patch
+  `target` holds under another id, as a rebasing merge queue lands it, does
+  not count. Every merge commit counts, since git cherry passes over merges
+  and a merge can hold a conflict resolution found nowhere else."
+  [io at ref target]
+  (+ (count (filter #(str/starts-with? % "+") (lines (apply git! io (concat at ["cherry" target ref])))))
+     (count (lines (apply git! io (concat at ["rev-list" "--merges" (str target ".." ref) "--"]))))))
+
 (defn- merged-into?
-  "Whether `branch` of `checkout` was merged into `target`: `target` holds
-  its tip, and the branch carries work of its own that got there, or the
-  merge left a trace. Its reflog shows commits made on it; else a merge
-  commit put the tip off the first-parent history of `target`, or the
-  upstream of the branch is gone. A branch started from the default branch
-  and only fast-forwarded since has none of these, so it never counts as
-  merged."
+  "Whether `branch` of `checkout` was merged into `target`. When `target`
+  holds its tip, the branch must carry work of its own that got there, or
+  the merge must have left a trace: its reflog shows commits made on it;
+  else a merge commit put the tip off the first-parent history of
+  `target`, or the upstream of the branch is gone. A branch started from
+  the default branch and only fast-forwarded since has none of these, so
+  it never counts as merged. When `target` lacks the tip, the branch counts
+  as merged once `target` holds the patch of each of its commits, see
+  `lacking`."
   [io checkout branch target]
   (let [ref (str "refs/heads/" branch)
         tip (rev! io checkout ref)]
-    (and (ancestor? io checkout tip target)
-         (or (some #(re-find #"^(commit|cherry-pick|revert)" %)
-                   (lines (:out (git io "-C" checkout "reflog" "show" "--format=%gs" ref))))
-             (= "[gone]" (git! io "-C" checkout "for-each-ref" "--format=%(upstream:track)" ref))
-             (not (some #{tip} (lines (git! io "-C" checkout "rev-list" "--first-parent" target "--not" (str tip "^@")))))))))
+    (if-not (ancestor? io checkout tip target)
+      (zero? (lacking io ["-C" checkout] ref target))
+      (or (some #(re-find #"^(commit|cherry-pick|revert)" %)
+                (lines (:out (git io "-C" checkout "reflog" "show" "--format=%gs" ref))))
+          (= "[gone]" (git! io "-C" checkout "for-each-ref" "--format=%(upstream:track)" ref))
+          (not (some #{tip} (lines (git! io "-C" checkout "rev-list" "--first-parent" target "--not" (str tip "^@")))))))))
 
 (defn- home-branch
   "The branch `checkout` returns to once its branch is merged: the default
@@ -739,15 +752,18 @@
                      :message (str "switched " where " from " branch " to " home "; " message)})))))))))
 
 (defn prune-branches!
-  "Deletes the local branches of the clone of `repository` whose commits the
+  "Deletes the local branches of the clone of `repository` whose changes the
   default branch of origin holds, keeping the default branch, development
-  and every branch a checkout has checked out. A worktree whose directory is
-  gone no longer keeps its branch: git refuses to delete a branch any
-  registered worktree holds, so those registrations are pruned first. A
-  branch whose upstream is gone but that holds commits origin lacks is kept
-  and reported. With `switch-merged`, each checkout on a merged branch first
-  returns to its home branch, see `switch-merged!`, unless its HEAD moved
-  within the last `quiet-seconds`. With `dry-run`, nothing changes. Returns
+  and every branch a checkout has checked out. A branch counts as merged
+  when origin holds its tip or, as a rebasing merge queue lands commits
+  under new ids, the patch of each of its commits, see `lacking`. A
+  worktree whose directory is gone no longer keeps its branch: git refuses
+  to delete a branch any registered worktree holds, so those registrations
+  are pruned first. Every other branch is kept and reported with the number
+  of commits origin lacks. With `switch-merged`, each checkout on a merged
+  branch first returns to its home branch, see `switch-merged!`, unless its
+  HEAD moved within the last `quiet-seconds`. With `dry-run`, nothing
+  changes. Returns
   {:status :missing|:failed|:done :message :switches [{:status :branch :tip
   :message}] :deleted [branch] :tips {branch sha} :kept [{:branch :message}]}."
   [io {:keys [dir branch]} dry-run & {:keys [switch-merged quiet-seconds] :or {quiet-seconds 0}}]
@@ -766,12 +782,13 @@
                             (when dry-run (keep #(when (= :switched (:status %)) (:branch %)) switches)))]
       (if-not ready
         {:status :failed :message (str "origin/" default " does not exist")}
-        (let [local (for [line (lines (git! io "--git-dir" gd "for-each-ref" "--format=%(refname:lstrip=2) %(upstream:track)" "refs/heads"))
-                          :let [[name track] (str/split line #" " 2)]
+        (let [local (for [line (lines (git! io "--git-dir" gd "for-each-ref" "--format=%(refname:lstrip=2)%00%(upstream)%00%(upstream:track)" "refs/heads"))
+                          :let [[name upstream track] (str/split line #"\u0000" -1)]
                           :when (not (protected name))]
-                      {:name name :gone (= "[gone]" track)})
-              merged? #(ancestor? io gd (str "refs/heads/" (:name %)) target)
-              {deleted true others false} (group-by (comp boolean merged?) local)
+                      {:name name
+                       :upstream (cond (= "[gone]" track) :gone (str/blank? upstream) :none :else :present)
+                       :lacking (lacking io ["--git-dir" gd] (str "refs/heads/" name) target)})
+              {deleted true others false} (group-by #(zero? (:lacking %)) local)
               tips (into {} (for [{:keys [name]} deleted]
                               [name (subs (rev! io gd (str "refs/heads/" name)) 0 12)]))]
           (when-not dry-run
@@ -781,12 +798,14 @@
            :switches (or switches [])
            :deleted (mapv :name deleted)
            :tips tips
-           :kept (vec (for [{:keys [name gone]} others
-                            :when gone]
-                        (let [n (git! io "--git-dir" gd "rev-list" "--count" (str target "..refs/heads/" name))]
-                          {:branch name
-                           :message (str "its upstream is gone and it holds " n (if (= "1" n) " commit" " commits")
-                                         " origin/" default " lacks")})))})))
+           :kept (vec (for [{:keys [name upstream lacking]} others]
+                        {:branch name
+                         :message (str (case upstream
+                                         :gone "its upstream is gone and it holds "
+                                         :none "it has no upstream and holds "
+                                         :present "it holds ")
+                                       lacking (if (= 1 lacking) " commit" " commits")
+                                       " origin/" default " lacks")}))})))
     {:status :missing :message "not cloned"}))
 
 (defn- move-children!
