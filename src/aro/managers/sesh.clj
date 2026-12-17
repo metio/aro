@@ -139,7 +139,7 @@
        (str/escape s (fn [c]
                        (case c
                          \\ "\\\\" \" "\\\"" \newline "\\n" \tab "\\t" \return "\\r"
-                         (when (< (int c) 0x20) (format "\\u%04x" (int c))))))
+                         (when (or (< (int c) 0x20) (= (int c) 0x7f)) (format "\\u%04x" (int c))))))
        "\""))
 
 (defn- toml-value [v]
