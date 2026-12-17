@@ -8,6 +8,7 @@
   an override or a custom session is written exactly as it would appear in
   airmux's YAML; each session manager renders them in its own format."
   (:require [aro.model :as model]
+            [aro.shell :as shell]
             [babashka.fs :as fs]
             [briko.fs :as fsx]
             [briko.paths :as paths]
@@ -40,18 +41,24 @@
                       session
                       (walk/stringify-keys override))))
 
+(defn- pull-alias
+  "The pane command defining `p` to pull `branch`, quoted twice: once for the
+  shell running the alias definition and once for the shell running `p`."
+  [branch]
+  (str "alias p=" (shell/literal (str "git pull origin " (shell/literal branch)))))
+
 (defn repository-session [{:keys [name dir layout branch session]}]
   (let [working-dir (home-relative dir)
         base (if (= :worktrees layout)
                {"session_name" (model/session-name name)
                 "working_dir" (str working-dir "/development")
-                "pane_commands" [(str "alias p='git pull origin " branch "'")]
+                "pane_commands" [(pull-alias branch)]
                 "windows" [{"development" {"panes" [{"clear" true}]}}
                            {branch {"working_dir" (str working-dir "/" branch)
                                     "panes" [{"clear" true}]}}]}
                {"session_name" (model/session-name name)
                 "working_dir" working-dir
-                "pane_commands" [(str "alias p='git pull origin " branch "'")]
+                "pane_commands" [(pull-alias branch)]
                 "windows" [{"edit" {"panes" [{"clear" true}]}}]})]
     (apply-override base session)))
 
