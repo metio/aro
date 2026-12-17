@@ -12,7 +12,8 @@
   Windows that are written the same in several sessions, such as the main
   worktree of every clone, are one [[window]]; a name that stands for
   different windows gets the session name in front."
-  (:require [babashka.fs :as fs]
+  (:require [aro.shell :as shell]
+            [babashka.fs :as fs]
             [briko.paths :as paths]
             [clojure.string :as str]))
 
@@ -85,15 +86,6 @@
                        (when (seq others)
                          [(str where " has " (inc (count others)) " panes, and sesh opens one; it keeps the first")]))}))
 
-(defn- shell-word
-  "`path` as one word for sh: bare when it holds only characters the shell
-  takes literally, else in double quotes, which keep a $VARIABLE the user
-  wrote expanding."
-  [path]
-  (if (re-matches #"[A-Za-z0-9_./~+@%:,=-]+" path)
-    path
-    (str "\"" (str/replace path #"[\\\"`]" #(str "\\" %)) "\"")))
-
 (defn- script [{:keys [dir commands]} session-dir]
   ;; a directory left relative or naming a variable other than HOME cannot be
   ;; relativized against the session's absolute one, and the shell resolves
@@ -102,7 +94,7 @@
                  (fs/relativize session-dir dir)
                  dir)]
     (str/join "; " (cond->> commands
-                     (not= dir session-dir) (cons (str "cd " (shell-word (str target))))))))
+                     (not= dir session-dir) (cons (str "cd " (shell/path (str target))))))))
 
 (defn session
   "The sesh session of the airmux `session` at `file`: {:session {...}

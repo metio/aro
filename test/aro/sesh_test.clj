@@ -3,6 +3,8 @@
 
 (ns aro.sesh-test
   (:require [aro.managers.sesh :as sesh]
+            [babashka.fs :as fs]
+            [babashka.process :as process]
             [aro.sessions :as sessions]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
@@ -92,7 +94,7 @@
                  "windows" [{"edit" nil}
                             {"cfg" {"working_dir" "$XDG_CONFIG_HOME/x"}}
                             {"sub" {"working_dir" "drafts"}}]}]
-    (is (= [{:name "cfg" :script "cd \"$XDG_CONFIG_HOME/x\""} {:name "sub" :script "cd drafts"}]
+    (is (= [{:name "cfg" :script "cd \"$XDG_CONFIG_HOME\"/x"} {:name "sub" :script "cd drafts"}]
            (:windows (sesh/session "n.yml" session home))))
     (is (string? (:text (sesh/render {"n.yml" session} home))) "one such window does not stop the others")))
 
@@ -101,5 +103,31 @@
                  "windows" [{"edit" nil}
                             {"music" {"working_dir" "/home/me/My Music"}}
                             {"odd" {"working_dir" "/home/me/a\"b`c"}}]}]
-    (is (= [{:name "music" :script "cd \"../My Music\""} {:name "odd" :script "cd \"../a\\\"b\\`c\""}]
+    (is (= [{:name "music" :script "cd '../My Music'"} {:name "odd" :script "cd '../a\"b`c'"}]
            (:windows (sesh/session "n.yml" session home))))))
+
+(deftest a-branch-window-directory-runs-no-command-substitution
+  (fs/with-temp-dir [root {:prefix "aro-sesh"}]
+    (doseq [branch ["x$(touch${IFS}pwned)" "x`touch pwned`" "x${IFS:=$(touch pwned)}" "it's"]]
+      (testing branch
+        (let [root (str (fs/canonicalize root))
+              clone (str root "/clone")
+              _ (fs/create-dirs (fs/path clone "development"))
+              _ (fs/create-dirs (fs/path clone branch))
+              {:keys [windows]} (sesh/session "r.yml" (sessions/repository-session {:name "r" :dir clone :layout :worktrees
+                                                                                   :branch branch :session {"pane_commands" nil}})
+                                              home)
+              script (:script (first (filter #(= branch (:name %)) windows)))
+              pwd (:out (process/shell {:dir (str clone "/development") :out :string :err :string :continue true}
+                                       "sh" "-c" (str (str/replace script #"; clear$" "") "; pwd -P")))]
+          (is (= (str clone "/" branch) (str/trim pwd)) "the window opens in the branch's worktree")
+          (is (not (fs/exists? (fs/path clone "development" "pwned"))) "the directory runs no command")
+          (fs/delete-tree clone))))))
+
+(deftest a-variable-the-user-wrote-in-a-window-directory-expands
+  (let [session {"session_name" "notes" "working_dir" "/home/me/notes"
+                 "windows" [{"edit" nil} {"cfg" {"working_dir" "${XDG_CONFIG_HOME}/my dir"}}]}
+        script (:script (first (:windows (sesh/session "n.yml" session home))))]
+    (is (= "/tmp/cfg/my dir"
+           (:out (process/shell {:out :string :extra-env {"XDG_CONFIG_HOME" "/tmp/cfg"}}
+                                "sh" "-c" (str "set -- " (subs script (count "cd ")) "; printf %s \"$1\"")))))))

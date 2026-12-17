@@ -6,6 +6,7 @@
             [aro.sessions :as sessions]
             [aro.support :as s :refer [path]]
             [babashka.fs :as fs]
+            [babashka.process :as process]
             [briko.paths]
             [cheshire.core :as json]
             [clj-yaml.core :as yaml]
@@ -228,3 +229,26 @@
 (deftest a-workspace-escapes-hidden-code-points
   (is (= "{\n  \"folders\" : [ {\n    \"path\" : \"/x/\\u202Egnp.exe\"\n  } ]\n}\n"
          (sessions/render-workspace {"folders" [{"path" "/x/‮gnp.exe"}]}))))
+
+(defn- sh
+  "The standard output of `script` run by sh in `dir`."
+  [dir script]
+  (:out (process/shell {:dir dir :out :string :err :string :continue true} "sh" "-c" script)))
+
+(deftest a-branch-name-in-the-pull-alias-stays-one-argument
+  (doseq [branch ["main';touch${IFS}pwned;'" "x$(touch${IFS}pwned)" "a`touch pwned`b" "a b;touch pwned"]]
+    (testing branch
+      (let [[line] (get (sessions/repository-session (repository "x" :plain :branch branch)) "pane_commands")
+            dir (path)
+            alias-word (subs line (count "alias p="))
+            body (sh dir (str "printf %s " alias-word))]
+        (is (str/starts-with? line "alias p="))
+        (is (= ["git" "pull" "origin" branch]
+               (str/split-lines (sh dir (str "set -- " body "; printf '%s\\n' \"$@\""))))
+            "the alias runs git pull with the branch as one argument")
+        (sh dir line)
+        (is (not (fs/exists? (path "pwned"))) "defining the alias runs nothing")))))
+
+(deftest a-plain-branch-name-stays-bare-in-the-pull-alias
+  (is (= ["alias p='git pull origin release/1.x'"]
+         (get (sessions/repository-session (repository "x" :worktrees :branch "release/1.x")) "pane_commands"))))
