@@ -131,3 +131,8 @@
     (is (= "/tmp/cfg/my dir"
            (:out (process/shell {:out :string :extra-env {"XDG_CONFIG_HOME" "/tmp/cfg"}}
                                 "sh" "-c" (str "set -- " (subs script (count "cd ")) "; printf %s \"$1\"")))))))
+
+(deftest control-characters-are-escaped-in-toml-strings
+  (let [{:keys [text]} (sesh/render {"a.yml" {"session_name" (str "a" (char 0x7f) "b" (char 0x01) "c") "working_dir" "/tmp"}} home)]
+    (is (str/includes? text "name = \"a\\u007fb\\u0001c\""))
+    (is (not (str/includes? text (str (char 0x7f)))))))
