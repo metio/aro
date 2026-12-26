@@ -24,14 +24,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - id: gate
-        uses: metio/ci/needs-release@1936f21f7eb207653b89aa02b43954c55b51f930 # 2026.12.13152523
+        uses: metio/ci/needs-release@5a5046a33c3990f0e16f7714197f4dcf618b84a5 # 2026.12.25134500
         with:
           paths: .github/workflows/release.yml src bb.edn aro .breto.edn README.md
-      - uses: metio/ci/breto@1936f21f7eb207653b89aa02b43954c55b51f930 # 2026.12.13152523
+      - uses: metio/ci/breto@5a5046a33c3990f0e16f7714197f4dcf618b84a5 # 2026.12.25134500
         if: steps.gate.outputs.needed == 'true'
         with:
           registries: github:metio/toolchains
-      - uses: metio/ci/clojure-deps@1936f21f7eb207653b89aa02b43954c55b51f930 # 2026.12.13152523
+      - uses: metio/ci/clojure-deps@5a5046a33c3990f0e16f7714197f4dcf618b84a5 # 2026.12.25134500
         if: steps.gate.outputs.needed == 'true'
         with:
           prepare: bb prepare
@@ -40,11 +40,11 @@ jobs:
         run: bb test
       - id: version
         if: steps.gate.outputs.needed == 'true'
-        uses: metio/ci/calver@1936f21f7eb207653b89aa02b43954c55b51f930 # 2026.12.13152523
+        uses: metio/ci/calver@5a5046a33c3990f0e16f7714197f4dcf618b84a5 # 2026.12.25134500
       - id: notes
         name: Generate release notes
         if: steps.gate.outputs.needed == 'true'
-        uses: metio/ci/release-notes@1936f21f7eb207653b89aa02b43954c55b51f930 # 2026.12.13152523
+        uses: metio/ci/release-notes@5a5046a33c3990f0e16f7714197f4dcf618b84a5 # 2026.12.25134500
         with:
           version: ${{ steps.version.outputs.version }}
           previous: ${{ steps.gate.outputs.last }}
@@ -53,14 +53,14 @@ jobs:
         run: bb uberjar target/aro.jar -m aro.main
       - id: executable
         if: steps.gate.outputs.needed == 'true'
-        uses: metio/ci/babashka-executable@1936f21f7eb207653b89aa02b43954c55b51f930 # 2026.12.13152523
+        uses: metio/ci/babashka-executable@5a5046a33c3990f0e16f7714197f4dcf618b84a5 # 2026.12.25134500
         with:
           name: aro
           jar: target/aro.jar
           version: ${{ steps.version.outputs.version }}
       - name: Sign the checksums
         if: steps.gate.outputs.needed == 'true'
-        uses: metio/ci/cosign-sign-blob@1936f21f7eb207653b89aa02b43954c55b51f930 # 2026.12.13152523
+        uses: metio/ci/cosign-sign-blob@5a5046a33c3990f0e16f7714197f4dcf618b84a5 # 2026.12.25134500
         with:
           file: ${{ steps.executable.outputs.checksums }}
       - name: Tag and publish the GitHub release
