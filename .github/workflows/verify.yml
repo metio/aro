@@ -16,10 +16,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: metio/ci/breto@1936f21f7eb207653b89aa02b43954c55b51f930 # 2026.12.13152523
+      - uses: metio/ci/breto@5a5046a33c3990f0e16f7714197f4dcf618b84a5 # 2026.12.25134500
         with:
           registries: github:metio/toolchains
-      - uses: metio/ci/clojure-deps@1936f21f7eb207653b89aa02b43954c55b51f930 # 2026.12.13152523
+      - uses: metio/ci/clojure-deps@5a5046a33c3990f0e16f7714197f4dcf618b84a5 # 2026.12.25134500
         with:
           prepare: bb prepare
       - run: bb test
@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: metio/ci/breto@1936f21f7eb207653b89aa02b43954c55b51f930 # 2026.12.13152523
+      - uses: metio/ci/breto@5a5046a33c3990f0e16f7714197f4dcf618b84a5 # 2026.12.25134500
         with:
           registries: github:metio/toolchains
       - env:
