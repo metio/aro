@@ -10,6 +10,10 @@ permissions:
   contents: read
 jobs:
   test:
+    # The tests run once per change, in the merge group: on a pull request this
+    # job is skipped, which Verify counts as passed, because the change already
+    # passed the full local gate before it was pushed.
+    if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
